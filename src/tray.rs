@@ -109,6 +109,9 @@ unsafe impl Sync for TrayUi {}
 impl TrayUi {
     pub fn new(config: AppConfig) -> Self {
         unsafe {
+            // Ensure application icon is recognized cleanly by macOS
+            setup_app_icon();
+
             // Register Action Handler Class
             register_action_handler_class();
 
@@ -582,5 +585,84 @@ extern "C" fn on_menu_action(_this: &Object, _cmd: Sel, sender: Id) {
                 _ => {}
             }
         }
+    }
+}
+
+/// Ensures that the macOS application icon is cleanly recognized and registered with NSApplication.
+pub fn setup_app_icon() -> bool {
+    unsafe {
+        let app_cls = match Class::get("NSApplication") {
+            Some(cls) => cls,
+            None => return false,
+        };
+        let app: Id = msg_send![app_cls, sharedApplication];
+
+        let image_cls = match Class::get("NSImage") {
+            Some(cls) => cls,
+            None => return false,
+        };
+
+        let icon_name = ns_string("AppIcon");
+        let mut icon: Id = msg_send![image_cls, imageNamed: icon_name];
+
+        if icon == NIL {
+            // Try loading from main bundle resources
+            if let Some(bundle_cls) = Class::get("NSBundle") {
+                let bundle: Id = msg_send![bundle_cls, mainBundle];
+                let ext = ns_string("icns");
+                let path: Id = msg_send![bundle, pathForResource: icon_name ofType: ext];
+                if path != NIL {
+                    let alloc_img: Id = msg_send![image_cls, alloc];
+                    icon = msg_send![alloc_img, initWithContentsOfFile: path];
+                }
+            }
+        }
+
+        if icon == NIL {
+            // Fallback for executable directory relative to bundle: ../Resources/AppIcon.icns
+            let in_bundle = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("../Resources/AppIcon.icns")))
+                .filter(|p| p.exists())
+                .and_then(|p| p.to_str().map(|s| s.to_string()));
+
+            if let Some(path_str) = in_bundle {
+                let ns_path = ns_string(&path_str);
+                let alloc_img: Id = msg_send![image_cls, alloc];
+                icon = msg_send![alloc_img, initWithContentsOfFile: ns_path];
+            }
+        }
+
+        if icon == NIL {
+            // Fallback for dev / cargo run from workspace
+            for candidate in ["resources/AppIcon.icns", "AppIcon.icns"] {
+                if std::path::Path::new(candidate).exists() {
+                    let path_str = ns_string(candidate);
+                    let alloc_img: Id = msg_send![image_cls, alloc];
+                    icon = msg_send![alloc_img, initWithContentsOfFile: path_str];
+                    if icon != NIL {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if icon != NIL {
+            let _: () = msg_send![app, setApplicationIconImage: icon];
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_setup_app_icon() {
+        let loaded = setup_app_icon();
+        assert!(loaded, "Application icon should be cleanly recognized and loaded");
     }
 }
