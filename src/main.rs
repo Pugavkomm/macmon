@@ -2,6 +2,7 @@
 #[macro_use]
 extern crate objc;
 
+mod autostart;
 mod config;
 mod metrics;
 mod purge;

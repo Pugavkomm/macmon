@@ -67,6 +67,7 @@ pub const TAG_INTERVAL_5S: isize = 205;
 
 pub const TAG_COPY_STATS: isize = 301;
 pub const TAG_PURGE_MEMORY: isize = 302;
+pub const TAG_LAUNCH_AT_LOGIN: isize = 303;
 
 pub static SHARED_INTERVAL_SECS: AtomicU64 = AtomicU64::new(2);
 pub static SHARED_TRAY: OnceLock<Arc<Mutex<TrayUi>>> = OnceLock::new();
@@ -85,6 +86,9 @@ pub struct TrayUi {
     pub item_pressure: Id,
     pub item_swap: Id,
     pub item_purge: Id,
+
+    // Launch at login item
+    pub item_launch_at_login: Id,
 
     // Style items
     pub item_style_compact: Id,
@@ -253,6 +257,17 @@ impl TrayUi {
             let sep: Id = msg_send![item_cls, separatorItem];
             let _: () = msg_send![menu, addItem: sep];
 
+            // Launch at Login
+            let item_launch_at_login = add_action_item(
+                menu,
+                handler,
+                "Launch at Login",
+                TAG_LAUNCH_AT_LOGIN,
+            );
+
+            let sep: Id = msg_send![item_cls, separatorItem];
+            let _: () = msg_send![menu, addItem: sep];
+
             // Quit item
             let quit_item: Id = msg_send![item_cls, alloc];
             let quit_title = ns_string("Quit MacMon");
@@ -278,6 +293,8 @@ impl TrayUi {
                 item_pressure,
                 item_swap,
                 item_purge,
+
+                item_launch_at_login,
 
                 item_style_compact,
                 item_style_icons,
@@ -510,7 +527,17 @@ impl TrayUi {
             set_check(self.item_interval_2s, inv == 2);
             set_check(self.item_interval_3s, inv == 3);
             set_check(self.item_interval_5s, inv == 5);
+
+            // Launch at login checkmark
+            set_check(self.item_launch_at_login, crate::autostart::is_enabled());
         }
+    }
+
+    pub fn toggle_launch_at_login(&mut self) {
+        if let Err(e) = crate::autostart::toggle() {
+            eprintln!("Failed to toggle launch at login: {e}");
+        }
+        self.update_checkmarks();
     }
 }
 
@@ -579,6 +606,7 @@ extern "C" fn on_menu_action(_this: &Object, _cmd: Sel, sender: Id) {
                 TAG_INTERVAL_5S => tray.set_interval(5),
                 TAG_COPY_STATS => tray.copy_stats_to_clipboard(),
                 TAG_PURGE_MEMORY => tray.trigger_purge(),
+                TAG_LAUNCH_AT_LOGIN => tray.toggle_launch_at_login(),
                 _ => {}
             }
         }
