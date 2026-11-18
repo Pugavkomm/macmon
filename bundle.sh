@@ -20,6 +20,11 @@ mkdir -p "$MACOS" "$RESOURCES"
 cp target/release/macmon "$MACOS/macmon"
 chmod +x "$MACOS/macmon"
 
+if [ -f "$DIR/resources/AppIcon.icns" ]; then
+    echo "==> Copying AppIcon.icns to Resources..."
+    cp "$DIR/resources/AppIcon.icns" "$RESOURCES/AppIcon.icns"
+fi
+
 cat << 'EOF' > "$CONTENTS/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -33,6 +38,10 @@ cat << 'EOF' > "$CONTENTS/Info.plist"
     <string>MacMon</string>
     <key>CFBundleDisplayName</key>
     <string>MacMon</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
