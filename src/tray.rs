@@ -1,7 +1,7 @@
 #![allow(unexpected_cfgs)]
 
 use crate::config::{AppConfig, DisplayStyle};
-use crate::metrics::SystemMetrics;
+use crate::metrics::{FanInfo, SystemMetrics, TierInfo};
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Object, Sel};
 use std::ffi::c_void;
@@ -54,6 +54,180 @@ pub fn ns_string(s: &str) -> Id {
     }
 }
 
+/// Renders a subtle, clean Unicode visual mini-meter/bar (e.g. `[■■■■□□□□]`).
+pub fn render_bar(pct: f32, width: usize) -> String {
+    let clamped = pct.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * (width as f32)).round() as usize;
+    let filled = filled.min(width);
+    let empty = width.saturating_sub(filled);
+    let mut bar = String::with_capacity(width * 3 + 2);
+    bar.push('[');
+    for _ in 0..filled {
+        bar.push('■');
+    }
+    for _ in 0..empty {
+        bar.push('□');
+    }
+    bar.push(']');
+    bar
+}
+
+// Menu Item Formatting Helpers
+pub fn format_header(chip: Option<&str>, model: Option<&str>) -> String {
+    match (chip, model) {
+        (Some(c), Some(model)) => format!(" {} ({})", c, model),
+        (Some(c), None) => format!(" {}", c),
+        (None, Some(model)) => format!(" Mac ({})", model),
+        (None, None) => " Mac System Monitor".to_string(),
+    }
+}
+
+pub fn format_cpu_temp(temp: Option<f32>) -> String {
+    match temp {
+        Some(c) => format!("  CPU Temp:        {:.1} °C", c),
+        None => "  CPU Temp:        --".to_string(),
+    }
+}
+
+pub fn format_gpu_temp(temp: Option<f32>) -> String {
+    match temp {
+        Some(g) => format!("  GPU Temp:        {:.1} °C", g),
+        None => "  GPU Temp:        N/A".to_string(),
+    }
+}
+
+pub fn format_cpu_load(load_pct: f32) -> String {
+    let bar = render_bar(load_pct, 8);
+    format!("  Total Load:      {} {:.1}%", bar, load_pct)
+}
+
+pub fn format_cpu_tiers(tiers: &[TierInfo]) -> String {
+    if !tiers.is_empty() {
+        let mut parts = Vec::new();
+        for t in tiers {
+            let freq_ghz = t.freq_mhz as f64 / 1000.0;
+            parts.push(format!("{}-Cores: {:.1}% @ {:.2} GHz", t.label, t.load_pct, freq_ghz));
+        }
+        format!("  {}", parts.join("  |  "))
+    } else {
+        "  Cores:           Active".to_string()
+    }
+}
+
+pub fn format_power(m: &SystemMetrics) -> String {
+    format!(
+        "  Power:           CPU {:.2} W | GPU {:.2} W | ANE {:.2} W | SoC {:.2} W",
+        m.cpu_power_w, m.gpu_power_w, m.ane_power_w, m.soc_power_w
+    )
+}
+
+pub fn format_ram(m: &SystemMetrics) -> String {
+    let ram_pct = m.ram_pct() as f32;
+    let bar = render_bar(ram_pct, 8);
+    format!(
+        "  RAM Usage:       {} {:.2} GB / {:.2} GB ({:.1}%)",
+        bar,
+        m.ram_used_gb(),
+        m.ram_total_gb(),
+        ram_pct
+    )
+}
+
+pub fn format_vm_stats(m: &SystemMetrics) -> String {
+    if let Some(vm) = m.vm_details {
+        format!(
+            "  Mach VM:         Wired {:.2}G | Active {:.2}G | Comp {:.2}G | Free {:.2}G",
+            vm.wired_gb(),
+            vm.active_gb(),
+            vm.compressed_gb(),
+            vm.free_gb()
+        )
+    } else {
+        "  Mach VM:         Active".to_string()
+    }
+}
+
+pub fn format_pressure(m: &SystemMetrics) -> String {
+    match m.memory_pressure_pct {
+        Some(p) => {
+            let p_bar = render_bar(p as f32, 8);
+            let level = if p < 40 {
+                "Normal"
+            } else if p < 70 {
+                "Warning"
+            } else {
+                "Critical"
+            };
+            format!("  Pressure:        {} {}% ({})", p_bar, p, level)
+        }
+        None => "  Pressure:        Normal".to_string(),
+    }
+}
+
+pub fn format_swap(m: &SystemMetrics) -> String {
+    format!(
+        "  Swap Usage:      {:.0} MB / {:.0} MB ({:.0}%)",
+        m.swap_used_mb(),
+        m.swap_total_mb(),
+        m.swap_pct()
+    )
+}
+
+pub fn format_fans(fans: &[FanInfo]) -> String {
+    if fans.is_empty() {
+        "  Fans:            Fanless / Silent (0 RPM)".to_string()
+    } else {
+        let parts: Vec<String> = fans
+            .iter()
+            .map(|f| {
+                if let Some(max) = f.max_rpm {
+                    format!("{}: {} RPM (max {})", f.name, f.rpm, max)
+                } else {
+                    format!("{}: {} RPM", f.name, f.rpm)
+                }
+            })
+            .collect();
+        format!("  Fans:            {}", parts.join(" | "))
+    }
+}
+
+pub fn format_battery(m: &SystemMetrics) -> String {
+    if let Some(pct) = m.battery_percent {
+        let state = if m.is_charging() {
+            "Charging"
+        } else if m.is_plugged() {
+            "Plugged"
+        } else {
+            "On Battery"
+        };
+        let dc_str = match m.dc_in_power_w {
+            Some(dc) if dc > 0.0 => format!(" • {:.1} W", dc),
+            _ => String::new(),
+        };
+        format!("  Battery:         {}% ({}{})", pct, state, dc_str)
+    } else if m.is_plugged() {
+        "  Power Source:    AC Power".to_string()
+    } else {
+        "  Power Source:    AC Power (Desktop)".to_string()
+    }
+}
+
+pub fn format_disk(m: &SystemMetrics) -> String {
+    format!(
+        "  Disk I/O:        R: {} | W: {}",
+        SystemMetrics::format_rate(m.disk_read_rate()),
+        SystemMetrics::format_rate(m.disk_write_rate())
+    )
+}
+
+pub fn format_network(m: &SystemMetrics) -> String {
+    format!(
+        "  Network:         ↓ {} | ↑ {}",
+        SystemMetrics::format_rate(m.net_in_rate()),
+        SystemMetrics::format_rate(m.net_out_rate())
+    )
+}
+
 // Menu Action Tags
 pub const TAG_STYLE_COMPACT: isize = 101;
 pub const TAG_STYLE_ICONS: isize = 102;
@@ -78,14 +252,32 @@ pub struct TrayUi {
     pub _menu: Id,
 
     // Dynamic menu item pointers
+    pub item_header: Id,
+
+    // Thermals
     pub item_cpu_temp: Id,
+    pub item_gpu_temp: Id,
+
+    // Processor
     pub item_cpu_load: Id,
     pub item_cpu_tiers: Id,
     pub item_power: Id,
+
+    // Memory
     pub item_ram: Id,
+    pub item_vm_stats: Id,
     pub item_pressure: Id,
     pub item_swap: Id,
     pub item_purge: Id,
+
+    // Hardware & Activity
+    pub item_fans: Id,
+    pub item_battery: Id,
+    pub item_disk: Id,
+    pub item_net: Id,
+
+    // Quick Actions
+    pub _item_copy_stats: Id,
 
     // Launch at login item
     pub item_launch_at_login: Id,
@@ -123,7 +315,7 @@ impl TrayUi {
             let handler: Id = msg_send![handler_cls, alloc];
             let handler: Id = msg_send![handler, init];
 
-            // 1. Status Item
+            // 1. Status Item in macOS menu bar
             let status_bar_cls = Class::get("NSStatusBar").unwrap();
             let status_bar: Id = msg_send![status_bar_cls, systemStatusBar];
             let status_item: Id = msg_send![status_bar, statusItemWithLength: -1.0f64];
@@ -138,7 +330,7 @@ impl TrayUi {
             let initial_title = ns_string("macmon...");
             let _: () = msg_send![button, setTitle: initial_title];
 
-            // 2. Menu
+            // 2. Menu Structure
             let menu_cls = Class::get("NSMenu").unwrap();
             let item_cls = Class::get("NSMenuItem").unwrap();
 
@@ -148,31 +340,34 @@ impl TrayUi {
 
             let empty_key = ns_string("");
 
-            // Header Item
-            let header: Id = msg_send![item_cls, alloc];
-            let header_title = ns_string(" Mac System Monitor");
-            let header: Id = msg_send![header, initWithTitle:header_title action:NIL keyEquivalent:empty_key];
-            let _: () = msg_send![header, setEnabled: 0isize]; // Disabled title style
-            let _: () = msg_send![menu, addItem: header];
+            // Header Item (Mac Model / Chip info)
+            let item_header = add_section_header(menu, " Mac System Monitor");
 
-            let sep: Id = msg_send![item_cls, separatorItem];
-            let _: () = msg_send![menu, addItem: sep];
+            add_separator(menu);
 
-            // CPU Section
-            let item_cpu_temp = add_info_item(menu, "🌡 CPU Temp: --");
-            let item_cpu_load = add_info_item(menu, "⚡ CPU Load: --");
-            let item_cpu_tiers = add_info_item(menu, "   P-Cores: -- | E-Cores: --");
-            let item_power = add_info_item(menu, "⚡ Power: --");
+            // THERMALS Section
+            add_section_header(menu, "THERMALS");
+            let item_cpu_temp = add_info_item(menu, "  CPU Temp:        --");
+            let item_gpu_temp = add_info_item(menu, "  GPU Temp:        --");
 
-            let sep: Id = msg_send![item_cls, separatorItem];
-            let _: () = msg_send![menu, addItem: sep];
+            add_separator(menu);
 
-            // Memory Section
-            let item_ram = add_info_item(menu, "🧠 RAM: --");
-            let item_pressure = add_info_item(menu, "📈 Memory Pressure: --");
-            let item_swap = add_info_item(menu, "💾 Swap: --");
+            // PROCESSOR Section
+            add_section_header(menu, "PROCESSOR");
+            let item_cpu_load = add_info_item(menu, "  Total Load:      [□□□□□□□□] --%");
+            let item_cpu_tiers = add_info_item(menu, "  Cores:           --");
+            let item_power = add_info_item(menu, "  Power:           --");
 
-            // Purge Memory Action
+            add_separator(menu);
+
+            // MEMORY Section
+            add_section_header(menu, "MEMORY");
+            let item_ram = add_info_item(menu, "  RAM Usage:       [□□□□□□□□] --");
+            let item_vm_stats = add_info_item(menu, "  Mach VM:         --");
+            let item_pressure = add_info_item(menu, "  Pressure:        [□□□□□□□□] --");
+            let item_swap = add_info_item(menu, "  Swap Usage:      --");
+
+            // Purge Inactive Memory Action
             let item_purge = add_action_item(
                 menu,
                 handler,
@@ -180,20 +375,26 @@ impl TrayUi {
                 TAG_PURGE_MEMORY,
             );
 
-            let sep: Id = msg_send![item_cls, separatorItem];
-            let _: () = msg_send![menu, addItem: sep];
+            add_separator(menu);
+
+            // HARDWARE & ACTIVITY Section
+            add_section_header(menu, "HARDWARE & ACTIVITY");
+            let item_fans = add_info_item(menu, "  Fans:            --");
+            let item_battery = add_info_item(menu, "  Battery:         --");
+            let item_disk = add_info_item(menu, "  Disk I/O:        --");
+            let item_net = add_info_item(menu, "  Network:         --");
+
+            add_separator(menu);
 
             // Quick Copy Action
-            let copy_item: Id = msg_send![item_cls, alloc];
-            let copy_title = ns_string("📋 Copy Stats to Clipboard");
-            let copy_item: Id = msg_send![copy_item, initWithTitle:copy_title action:sel!(menuAction:) keyEquivalent:empty_key];
-            let _: () = msg_send![copy_item, setTarget: handler];
-            let _: () = msg_send![copy_item, setTag: TAG_COPY_STATS];
-            let _: () = msg_send![copy_item, setEnabled: 1isize];
-            let _: () = msg_send![menu, addItem: copy_item];
+            let item_copy_stats = add_action_item(
+                menu,
+                handler,
+                "📋 Copy Telemetry to Clipboard",
+                TAG_COPY_STATS,
+            );
 
-            let sep: Id = msg_send![item_cls, separatorItem];
-            let _: () = msg_send![menu, addItem: sep];
+            add_separator(menu);
 
             // Display Style Submenu
             let style_parent: Id = msg_send![item_cls, alloc];
@@ -257,8 +458,7 @@ impl TrayUi {
                 TAG_INTERVAL_5S,
             );
 
-            let sep: Id = msg_send![item_cls, separatorItem];
-            let _: () = msg_send![menu, addItem: sep];
+            add_separator(menu);
 
             // Launch at Login
             let item_launch_at_login = add_action_item(
@@ -268,8 +468,7 @@ impl TrayUi {
                 TAG_LAUNCH_AT_LOGIN,
             );
 
-            let sep: Id = msg_send![item_cls, separatorItem];
-            let _: () = msg_send![menu, addItem: sep];
+            add_separator(menu);
 
             // Quit item
             let quit_item: Id = msg_send![item_cls, alloc];
@@ -288,15 +487,27 @@ impl TrayUi {
                 status_button: button,
                 _menu: menu,
 
+                item_header,
+
                 item_cpu_temp,
+                item_gpu_temp,
+
                 item_cpu_load,
                 item_cpu_tiers,
                 item_power,
+
                 item_ram,
+                item_vm_stats,
                 item_pressure,
                 item_swap,
                 item_purge,
 
+                item_fans,
+                item_battery,
+                item_disk,
+                item_net,
+
+                _item_copy_stats: item_copy_stats,
                 item_launch_at_login,
 
                 item_style_compact,
@@ -320,81 +531,57 @@ impl TrayUi {
 
     pub fn update_metrics(&mut self, m: SystemMetrics) {
         unsafe {
+            // Status bar title
             let title = m.format_title(self.config.style);
             let ns_title = ns_string(&title);
             let _: () = msg_send![self.status_button, setTitle: ns_title];
 
-            // CPU Temp
-            let temp_str = match (m.cpu_temp, m.gpu_temp) {
-                (Some(c), Some(g)) => {
-                    format!("🌡 CPU Temp:       {:.1} °C  (GPU: {:.1} °C)", c, g)
-                }
-                (Some(c), None) => format!("🌡 CPU Temp:       {:.1} °C", c),
-                _ => "🌡 CPU Temp:       --".to_string(),
-            };
-            set_item_title(self.item_cpu_temp, &temp_str);
+            // 1. Header (Hardware / Chip info)
+            let hw_title = format_header(m.chip_name.as_deref(), m.mac_model.as_deref());
+            set_item_title(self.item_header, &hw_title);
 
-            // CPU Load
-            let load_str = format!("⚡ CPU Load:       {:.1}%", m.cpu_load_pct);
+            // 2. Thermals
+            let cpu_temp_str = format_cpu_temp(m.cpu_temp);
+            set_item_title(self.item_cpu_temp, &cpu_temp_str);
+
+            let gpu_temp_str = format_gpu_temp(m.gpu_temp);
+            set_item_title(self.item_gpu_temp, &gpu_temp_str);
+
+            // 3. Processor
+            let load_str = format_cpu_load(m.cpu_load_pct);
             set_item_title(self.item_cpu_load, &load_str);
 
-            // Tiers breakdown
-            let tiers_str = if !m.tiers.is_empty() {
-                let mut parts = Vec::new();
-                for t in &m.tiers {
-                    let freq_ghz = t.freq_mhz as f64 / 1000.0;
-                    parts.push(format!("{}-Cores: {:.1}% @ {:.2} GHz", t.label, t.load_pct, freq_ghz));
-                }
-                format!("   {}", parts.join(" | "))
-            } else {
-                "   Cores: active".to_string()
-            };
+            let tiers_str = format_cpu_tiers(&m.tiers);
             set_item_title(self.item_cpu_tiers, &tiers_str);
 
-            // Power
-            let power_str = format!(
-                "⚡ Power:          CPU {:.2} W | SoC {:.2} W",
-                m.cpu_power_w, m.soc_power_w
-            );
+            let power_str = format_power(&m);
             set_item_title(self.item_power, &power_str);
 
-            // RAM
-            let ram_str = format!(
-                "🧠 RAM:            {:.2} GB / {:.2} GB ({:.1}%)",
-                m.ram_used_gb(),
-                m.ram_total_gb(),
-                m.ram_pct()
-            );
+            // 4. Memory
+            let ram_str = format_ram(&m);
             set_item_title(self.item_ram, &ram_str);
 
-            // Memory Pressure
-            let pressure_str = match m.memory_pressure_pct {
-                Some(p) => {
-                    let level = if p < 40 {
-                        "Normal"
-                    } else if p < 70 {
-                        "Warning"
-                    } else {
-                        "Critical"
-                    };
-                    format!("📈 Pressure:       {}% ({})", p, level)
-                }
-                None => "📈 Pressure:       Normal".to_string(),
-            };
+            let vm_str = format_vm_stats(&m);
+            set_item_title(self.item_vm_stats, &vm_str);
+
+            let pressure_str = format_pressure(&m);
             set_item_title(self.item_pressure, &pressure_str);
 
-            // Swap
-            let swap_str = format!(
-                "💾 Swap:           {:.0} MB / {:.0} MB ({:.0}%)",
-                m.swap_used_mb(),
-                m.swap_total_mb(),
-                if m.swap_total_bytes > 0 {
-                    (m.swap_used_bytes as f64 / m.swap_total_bytes as f64) * 100.0
-                } else {
-                    0.0
-                }
-            );
+            let swap_str = format_swap(&m);
             set_item_title(self.item_swap, &swap_str);
+
+            // 5. Hardware & Activity
+            let fans_str = format_fans(&m.fans);
+            set_item_title(self.item_fans, &fans_str);
+
+            let battery_str = format_battery(&m);
+            set_item_title(self.item_battery, &battery_str);
+
+            let disk_str = format_disk(&m);
+            set_item_title(self.item_disk, &disk_str);
+
+            let net_str = format_network(&m);
+            set_item_title(self.item_net, &net_str);
 
             self.latest_metrics = Some(m);
         }
@@ -422,25 +609,83 @@ impl TrayUi {
 
     pub fn copy_stats_to_clipboard(&self) {
         if let Some(ref m) = self.latest_metrics {
+            let hw_line = match (&m.chip_name, &m.mac_model) {
+                (Some(c), Some(model)) => format!("Hardware: {}\nModel: {}\n", c, model),
+                (Some(c), None) => format!("Hardware: {}\n", c),
+                (None, Some(model)) => format!("Model: {}\n", model),
+                (None, None) => String::new(),
+            };
+
+            let fans_line = if m.fans.is_empty() {
+                "Fans: Fanless / Silent\n".to_string()
+            } else {
+                let parts: Vec<String> = m.fans.iter().map(|f| format!("{}: {} RPM", f.name, f.rpm)).collect();
+                format!("Fans: {}\n", parts.join(" | "))
+            };
+
+            let battery_line = if let Some(pct) = m.battery_percent {
+                format!(
+                    "Battery: {}% (Charging: {}, Plugged: {}{})\n",
+                    pct,
+                    m.is_charging(),
+                    m.is_plugged(),
+                    match m.dc_in_power_w {
+                        Some(dc) => format!(" | DC In: {:.1} W", dc),
+                        None => String::new(),
+                    }
+                )
+            } else {
+                "Battery: N/A (Desktop / AC)\n".to_string()
+            };
+
+            let vm_line = if let Some(vm) = m.vm_details {
+                format!(
+                    "Mach VM: Wired {:.2} GB | Active {:.2} GB | Compressed {:.2} GB | Free {:.2} GB\n",
+                    vm.wired_gb(),
+                    vm.active_gb(),
+                    vm.compressed_gb(),
+                    vm.free_gb()
+                )
+            } else {
+                String::new()
+            };
+
             let text = format!(
                 "--- MacMon Telemetry ---\n\
-                 CPU Temp: {:.1} °C (GPU: {:.1} °C)\n\
+                 {}\
+                 CPU Temp: {:.1} °C (GPU: {})\n\
                  CPU Load: {:.1}%\n\
-                 Power: CPU {:.2} W | SoC {:.2} W\n\
+                 Power: CPU {:.2} W | GPU {:.2} W | ANE {:.2} W | SoC {:.2} W\n\
                  RAM: {:.2} GB / {:.2} GB ({:.1}%)\n\
-                 Swap: {:.0} MB / {:.0} MB\n\
-                 Pressure: {}%\n",
+                 {}\
+                 Swap: {:.0} MB / {:.0} MB ({:.1}%)\n\
+                 Pressure: {}%\n\
+                 {}\
+                 {}\
+                 Disk I/O: R: {} | W: {}\n\
+                 Network: ↓ {} | ↑ {}\n",
+                hw_line,
                 m.cpu_temp.unwrap_or(0.0),
-                m.gpu_temp.unwrap_or(0.0),
+                m.gpu_temp.map(|g| format!("{:.1} °C", g)).unwrap_or_else(|| "N/A".into()),
                 m.cpu_load_pct,
                 m.cpu_power_w,
+                m.gpu_power_w,
+                m.ane_power_w,
                 m.soc_power_w,
                 m.ram_used_gb(),
                 m.ram_total_gb(),
                 m.ram_pct(),
+                vm_line,
                 m.swap_used_mb(),
                 m.swap_total_mb(),
+                m.swap_pct(),
                 m.memory_pressure_pct.unwrap_or(0),
+                fans_line,
+                battery_line,
+                SystemMetrics::format_rate(m.disk_read_rate()),
+                SystemMetrics::format_rate(m.disk_write_rate()),
+                SystemMetrics::format_rate(m.net_in_rate()),
+                SystemMetrics::format_rate(m.net_out_rate()),
             );
 
             unsafe {
@@ -552,6 +797,23 @@ unsafe fn set_check(item: Id, checked: bool) {
 unsafe fn set_item_title(item: Id, text: &str) {
     let title = ns_string(text);
     let _: () = msg_send![item, setTitle: title];
+}
+
+unsafe fn add_separator(menu: Id) {
+    let item_cls = Class::get("NSMenuItem").unwrap();
+    let sep: Id = msg_send![item_cls, separatorItem];
+    let _: () = msg_send![menu, addItem: sep];
+}
+
+unsafe fn add_section_header(menu: Id, title: &str) -> Id {
+    let item_cls = Class::get("NSMenuItem").unwrap();
+    let item: Id = msg_send![item_cls, alloc];
+    let empty_key = ns_string("");
+    let ns_t = ns_string(title);
+    let item: Id = msg_send![item, initWithTitle:ns_t action:NIL keyEquivalent:empty_key];
+    let _: () = msg_send![item, setEnabled: 0isize]; // Disabled title style
+    let _: () = msg_send![menu, addItem: item];
+    item
 }
 
 unsafe fn add_info_item(menu: Id, title: &str) -> Id {
@@ -692,5 +954,125 @@ mod tests {
     fn test_setup_app_icon() {
         let loaded = setup_app_icon();
         assert!(loaded, "Application icon should be cleanly recognized and loaded");
+    }
+
+    #[test]
+    fn test_render_bar() {
+        assert_eq!(render_bar(0.0, 8), "[□□□□□□□□]");
+        assert_eq!(render_bar(12.5, 8), "[■□□□□□□□]");
+        assert_eq!(render_bar(25.0, 8), "[■■□□□□□□]");
+        assert_eq!(render_bar(50.0, 8), "[■■■■□□□□]");
+        assert_eq!(render_bar(75.0, 8), "[■■■■■■□□]");
+        assert_eq!(render_bar(100.0, 8), "[■■■■■■■■]");
+        assert_eq!(render_bar(-10.0, 8), "[□□□□□□□□]");
+        assert_eq!(render_bar(150.0, 8), "[■■■■■■■■]");
+    }
+
+    #[test]
+    fn test_action_tags() {
+        assert_ne!(TAG_COPY_STATS, TAG_PURGE_MEMORY);
+        assert_ne!(TAG_PURGE_MEMORY, TAG_LAUNCH_AT_LOGIN);
+        assert_eq!(TAG_STYLE_COMPACT, 101);
+        assert_eq!(TAG_INTERVAL_2S, 202);
+    }
+
+    #[test]
+    fn test_menu_formatters() {
+        let m = SystemMetrics {
+            chip_name: Some("Apple M4".into()),
+            mac_model: Some("Mac16,12".into()),
+            cpu_temp: Some(44.5),
+            gpu_temp: Some(40.2),
+            cpu_load_pct: 35.0,
+            tiers: vec![
+                TierInfo {
+                    label: "P".into(),
+                    freq_mhz: 3800,
+                    load_pct: 42.0,
+                },
+                TierInfo {
+                    label: "E".into(),
+                    freq_mhz: 2400,
+                    load_pct: 18.0,
+                },
+            ],
+            cpu_power_w: 4.5,
+            gpu_power_w: 1.2,
+            ane_power_w: 0.0,
+            soc_power_w: 6.8,
+            ram_used_bytes: 8 * 1024 * 1024 * 1024,
+            ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            memory_pressure_pct: Some(25),
+            fans: vec![FanInfo {
+                name: "Fan 1".into(),
+                rpm: 1250,
+                max_rpm: Some(4500),
+            }],
+            battery_percent: Some(85),
+            battery_charging: Some(true),
+            battery_plugged: Some(true),
+            dc_in_power_w: Some(65.0),
+            disk_read_bytes_per_sec: Some(1024 * 1024 * 12),
+            disk_write_bytes_per_sec: Some(1024 * 1024 * 2),
+            net_in_bytes_per_sec: Some(1024 * 512),
+            net_out_bytes_per_sec: Some(1024 * 128),
+            ..Default::default()
+        };
+
+        let hdr = format_header(m.chip_name.as_deref(), m.mac_model.as_deref());
+        assert_eq!(hdr, " Apple M4 (Mac16,12)");
+
+        let cpu_t = format_cpu_temp(m.cpu_temp);
+        assert!(cpu_t.contains("44.5 °C"));
+
+        let gpu_t = format_gpu_temp(m.gpu_temp);
+        assert!(gpu_t.contains("40.2 °C"));
+
+        let load = format_cpu_load(m.cpu_load_pct);
+        assert!(load.contains("[■■■□□□□□]"));
+        assert!(load.contains("35.0%"));
+
+        let tiers = format_cpu_tiers(&m.tiers);
+        assert!(tiers.contains("P-Cores: 42.0% @ 3.80 GHz"));
+        assert!(tiers.contains("E-Cores: 18.0% @ 2.40 GHz"));
+
+        let ram = format_ram(&m);
+        assert!(ram.contains("[■■■■□□□□]"));
+        assert!(ram.contains("8.00 GB / 16.00 GB"));
+
+        let pressure = format_pressure(&m);
+        assert!(pressure.contains("25% (Normal)"));
+
+        let fans = format_fans(&m.fans);
+        assert!(fans.contains("Fan 1: 1250 RPM (max 4500)"));
+
+        let batt = format_battery(&m);
+        assert!(batt.contains("85% (Charging • 65.0 W)"));
+
+        let disk = format_disk(&m);
+        assert!(disk.contains("Disk I/O:        R: 12.0 MB/s | W: 2.0 MB/s"));
+
+        let net = format_network(&m);
+        assert!(net.contains("Network:         ↓ 512 KB/s | ↑ 128 KB/s"));
+    }
+
+    #[test]
+    fn test_menu_formatters_empty_fallback() {
+        let empty = SystemMetrics::default();
+
+        let hdr = format_header(None, None);
+        assert_eq!(hdr, " Mac System Monitor");
+
+        let cpu_t = format_cpu_temp(None);
+        assert_eq!(cpu_t, "  CPU Temp:        --");
+
+        let gpu_t = format_gpu_temp(None);
+        assert_eq!(gpu_t, "  GPU Temp:        N/A");
+
+        let fans = format_fans(&[]);
+        assert_eq!(fans, "  Fans:            Fanless / Silent (0 RPM)");
+
+        let batt = format_battery(&empty);
+        assert_eq!(batt, "  Power Source:    AC Power (Desktop)");
     }
 }
