@@ -40,43 +40,155 @@ fn print_once() {
     let mut collector = Collector::new();
     let m = collector.sample(500);
 
-    println!("\n=== MacMon System Metrics ===");
-    if let Some(t) = m.cpu_temp {
-        println!("CPU Temperature: {:.1} °C", t);
+    println!("\n=== MacMon System Telemetry ===");
+
+    // Hardware / Model Header
+    let hw_line = match (&m.chip_name, &m.mac_model) {
+        (Some(c), Some(model)) => format!("Hardware:        {} ({})", c, model),
+        (Some(c), None) => format!("Hardware:        {}", c),
+        (None, Some(model)) => format!("Hardware:        {}", model),
+        (None, None) => "Hardware:        Apple Silicon".to_string(),
+    };
+    println!("{}", hw_line);
+
+    // Thermals
+    println!("\n[THERMALS]");
+    match (m.cpu_temp, m.gpu_temp) {
+        (Some(c), Some(g)) => {
+            println!("CPU Temperature: {:.1} °C", c);
+            println!("GPU Temperature: {:.1} °C", g);
+        }
+        (Some(c), None) => {
+            println!("CPU Temperature: {:.1} °C", c);
+            println!("GPU Temperature: N/A");
+        }
+        _ => {
+            println!("CPU Temperature: N/A");
+            println!("GPU Temperature: N/A");
+        }
+    }
+
+    // Processor
+    println!("\n[PROCESSOR]");
+    println!("Total CPU Load:  {:.1}%", m.cpu_load_pct);
+    if m.tiers.is_empty() {
+        println!("  └─ Cores:       Active");
     } else {
-        println!("CPU Temperature: N/A");
+        for tier in &m.tiers {
+            println!(
+                "  └─ {:<10}  {:.1}% @ {:.2} GHz",
+                format!("{}-Cores:", tier.label),
+                tier.load_pct,
+                tier.freq_mhz as f64 / 1000.0
+            );
+        }
     }
-    if let Some(g) = m.gpu_temp {
-        println!("GPU Temperature: {:.1} °C", g);
+
+    // Power Rails
+    println!("\n[POWER RAILS]");
+    println!("SoC Total:       {:.2} W", m.soc_power_w);
+    println!("CPU:             {:.2} W", m.cpu_power_w);
+    println!("GPU:             {:.2} W", m.gpu_power_w);
+    println!("ANE:             {:.2} W", m.ane_power_w);
+    println!("RAM:             {:.2} W", m.ram_power_w);
+    println!("System:          {:.2} W", m.sys_power_w);
+    if let Some(dc) = m.dc_in_power_w {
+        println!("DC Input:        {:.2} W", dc);
     }
-    println!("CPU Load:        {:.1}%", m.cpu_load_pct);
-    for tier in &m.tiers {
-        println!(
-            "  └─ {}-Cores:     {:.1}% @ {:.2} GHz",
-            tier.label,
-            tier.load_pct,
-            tier.freq_mhz as f64 / 1000.0
-        );
-    }
+
+    // Memory & VM Stats
+    println!("\n[MEMORY & SWAP]");
     println!(
-        "Power:           CPU {:.2} W | SoC {:.2} W",
-        m.cpu_power_w, m.soc_power_w
-    );
-    println!(
-        "Memory (RAM):    {:.2} GB / {:.2} GB ({:.1}%)",
+        "RAM Usage:       {:.2} GB / {:.2} GB ({:.1}%)",
         m.ram_used_gb(),
         m.ram_total_gb(),
         m.ram_pct()
     );
     if let Some(p) = m.memory_pressure_pct {
-        println!("Memory Pressure: {}%", p);
+        let level = if p < 40 {
+            "Normal"
+        } else if p < 70 {
+            "Warning"
+        } else {
+            "Critical"
+        };
+        println!("Memory Pressure: {}% ({})", p, level);
+    }
+    if let Some(vm) = m.vm_details {
+        println!(
+            "Mach VM:         Wired: {:.2} GB | Active: {:.2} GB | Compressed: {:.2} GB | Free: {:.2} GB",
+            vm.wired_gb(),
+            vm.active_gb(),
+            vm.compressed_gb(),
+            vm.free_gb()
+        );
     }
     println!(
-        "Swap Usage:      {:.0} MB / {:.0} MB",
+        "Swap Usage:      {:.0} MB / {:.0} MB ({:.1}%)",
         m.swap_used_mb(),
-        m.swap_total_mb()
+        m.swap_total_mb(),
+        m.swap_pct()
     );
-    println!("=============================\n");
+
+    // Hardware & Activity
+    println!("\n[HARDWARE & ACTIVITY]");
+    if m.fans.is_empty() {
+        println!("Fans:            Fanless / Inactive (0 RPM)");
+    } else {
+        let fan_strs: Vec<String> = m
+            .fans
+            .iter()
+            .map(|f| {
+                if let Some(max) = f.max_rpm {
+                    format!("{}: {} RPM (max {} RPM)", f.name, f.rpm, max)
+                } else {
+                    format!("{}: {} RPM", f.name, f.rpm)
+                }
+            })
+            .collect();
+        println!("Fans:            {}", fan_strs.join(" | "));
+    }
+
+    if let Some(pct) = m.battery_percent {
+        let charging_str = if m.is_charging() {
+            "Charging"
+        } else if m.is_plugged() {
+            "Plugged (Not charging)"
+        } else {
+            "On Battery"
+        };
+        let dc_str = match m.dc_in_power_w {
+            Some(dc) => format!(" | DC In: {:.1} W", dc),
+            None => String::new(),
+        };
+        println!("Battery:         {}% ({}{})", pct, charging_str, dc_str);
+    } else if m.is_plugged() {
+        println!("Power Source:    AC Power");
+    } else {
+        println!("Battery:         N/A (Desktop / AC)");
+    }
+
+    let net_in_str = m
+        .net_in_bytes_per_sec
+        .map(metrics::SystemMetrics::format_rate)
+        .unwrap_or_else(|| "0 B/s".into());
+    let net_out_str = m
+        .net_out_bytes_per_sec
+        .map(metrics::SystemMetrics::format_rate)
+        .unwrap_or_else(|| "0 B/s".into());
+    println!("Network:         ↓ {} | ↑ {}", net_in_str, net_out_str);
+
+    let disk_r_str = m
+        .disk_read_bytes_per_sec
+        .map(metrics::SystemMetrics::format_rate)
+        .unwrap_or_else(|| "0 B/s".into());
+    let disk_w_str = m
+        .disk_write_bytes_per_sec
+        .map(metrics::SystemMetrics::format_rate)
+        .unwrap_or_else(|| "0 B/s".into());
+    println!("Disk I/O:        R: {} | W: {}", disk_r_str, disk_w_str);
+
+    println!("===============================\n");
 }
 
 fn main() {

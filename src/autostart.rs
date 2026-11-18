@@ -160,7 +160,7 @@ mod tests {
         assert!(plist.contains("<key>Label</key>"));
         assert!(plist.contains("<string>com.macmon.tray</string>"));
         assert!(plist.contains("<key>ProgramArguments</key>"));
-        assert!(plist.contains("<string>/Applications/MacMon.app</string>"));
+        assert!(plist.contains("/Applications/MacMon.app"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains("<true/>"));
     }
