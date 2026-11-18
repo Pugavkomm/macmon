@@ -4,6 +4,7 @@ extern crate objc;
 
 mod config;
 mod metrics;
+mod purge;
 mod tray;
 
 use config::AppConfig;
@@ -24,7 +25,8 @@ fn print_help() {
          OPTIONS:\n    \
              -h, --help       Print this help message\n    \
              -v, --version    Print version information\n    \
-             --once           Print current system metrics once to stdout and exit\n\n\
+             --once           Print current system metrics once to stdout and exit\n    \
+             --purge          Purge inactive memory and disk cache, then exit\n\n\
          MENU BAR USAGE:\n    \
              Runs in the macOS menu bar (status item).\n    \
              Click the menu bar item to view detailed telemetry, change display style,\n    \
@@ -90,6 +92,19 @@ fn main() {
             }
             "--once" => {
                 print_once();
+                return;
+            }
+            "--purge" => {
+                println!("Purging inactive memory cache...");
+                let before = purge::get_free_bytes();
+                let freed = purge::purge_memory();
+                let after = purge::get_free_bytes();
+                println!(
+                    "Purge completed!\n  Before Free: {:.2} GB\n  After Free:  {:.2} GB\n  Freed:       {:.2} GB",
+                    before as f64 / 1024.0 / 1024.0 / 1024.0,
+                    after as f64 / 1024.0 / 1024.0 / 1024.0,
+                    freed as f64 / 1024.0 / 1024.0 / 1024.0,
+                );
                 return;
             }
             other => {

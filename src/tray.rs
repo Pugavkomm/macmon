@@ -66,6 +66,7 @@ pub const TAG_INTERVAL_3S: isize = 203;
 pub const TAG_INTERVAL_5S: isize = 205;
 
 pub const TAG_COPY_STATS: isize = 301;
+pub const TAG_PURGE_MEMORY: isize = 302;
 
 pub static SHARED_INTERVAL_SECS: AtomicU64 = AtomicU64::new(2);
 pub static SHARED_TRAY: OnceLock<Arc<Mutex<TrayUi>>> = OnceLock::new();
@@ -83,6 +84,7 @@ pub struct TrayUi {
     pub item_ram: Id,
     pub item_pressure: Id,
     pub item_swap: Id,
+    pub item_purge: Id,
 
     // Style items
     pub item_style_compact: Id,
@@ -162,6 +164,14 @@ impl TrayUi {
             let item_ram = add_info_item(menu, "🧠 RAM: --");
             let item_pressure = add_info_item(menu, "📈 Memory Pressure: --");
             let item_swap = add_info_item(menu, "💾 Swap: --");
+
+            // Purge Memory Action
+            let item_purge = add_action_item(
+                menu,
+                handler,
+                "🧹 Purge Inactive Memory",
+                TAG_PURGE_MEMORY,
+            );
 
             let sep: Id = msg_send![item_cls, separatorItem];
             let _: () = msg_send![menu, addItem: sep];
@@ -267,6 +277,7 @@ impl TrayUi {
                 item_ram,
                 item_pressure,
                 item_swap,
+                item_purge,
 
                 item_style_compact,
                 item_style_icons,
@@ -423,6 +434,63 @@ impl TrayUi {
         }
     }
 
+    pub fn trigger_purge(&mut self) {
+        static IS_PURGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if IS_PURGING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+
+        unsafe {
+            set_item_title(self.item_purge, "⏳ Purging Inactive Memory...");
+            let _: () = msg_send![self.item_purge, setEnabled: 0isize];
+        }
+
+        std::thread::spawn(move || {
+            let freed = crate::purge::purge_memory();
+            dispatch_to_main(move || {
+                if let Some(tray_arc) = SHARED_TRAY.get() {
+                    let mut tray = tray_arc.lock().unwrap();
+                    tray.on_purge_finished(freed);
+                }
+                IS_PURGING.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+        });
+    }
+
+    pub fn on_purge_finished(&mut self, freed_bytes: u64) {
+        let msg = if freed_bytes > (100 * 1024 * 1024) {
+            format!(
+                "✓ Purged! (+{:.1} GB Free)",
+                freed_bytes as f64 / 1024.0 / 1024.0 / 1024.0
+            )
+        } else {
+            "✓ Purged! (Cache Cleared)".to_string()
+        };
+
+        unsafe {
+            set_item_title(self.item_purge, &msg);
+        }
+
+        // Trigger immediate sampling to update all metrics and title right away
+        let mut collector = crate::metrics::Collector::new();
+        let m = collector.sample(200);
+        self.update_metrics(m);
+
+        // Reset title after 3 seconds
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            dispatch_to_main(|| {
+                if let Some(tray_arc) = SHARED_TRAY.get() {
+                    let tray = tray_arc.lock().unwrap();
+                    unsafe {
+                        set_item_title(tray.item_purge, "🧹 Purge Inactive Memory");
+                        let _: () = msg_send![tray.item_purge, setEnabled: 1isize];
+                    }
+                }
+            });
+        });
+    }
+
     fn update_checkmarks(&self) {
         unsafe {
             // Style checkmarks
@@ -510,6 +578,7 @@ extern "C" fn on_menu_action(_this: &Object, _cmd: Sel, sender: Id) {
                 TAG_INTERVAL_3S => tray.set_interval(3),
                 TAG_INTERVAL_5S => tray.set_interval(5),
                 TAG_COPY_STATS => tray.copy_stats_to_clipboard(),
+                TAG_PURGE_MEMORY => tray.trigger_purge(),
                 _ => {}
             }
         }
