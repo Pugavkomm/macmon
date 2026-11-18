@@ -1,4 +1,5 @@
 target/
 MacMon.app/
+*.dmg
 *.log
 .DS_Store
