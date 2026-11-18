@@ -1,0 +1,4 @@
+target/
+MacMon.app/
+*.log
+.DS_Store
