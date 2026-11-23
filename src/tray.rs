@@ -1,18 +1,29 @@
 #![allow(unexpected_cfgs)]
 
-use crate::config::{AppConfig, DisplayStyle};
+use crate::config::{AppConfig, DisplayStyle, TempUnit};
+use crate::graphics::{
+    self, ActivitySnapshot, CardKind, CoreSample, DashboardSnapshot, FanSample, MemorySnapshot,
+    RenderVisibility, SensorSample, TempScale, FONT_WEIGHT_REGULAR, ns_font, ns_string_auto,
+    with_autorelease_pool,
+};
+use crate::history::MetricsHistory;
 use crate::metrics::{FanInfo, SystemMetrics, TierInfo};
 use objc::declare::ClassDecl;
-use objc::runtime::{Class, Object, Sel};
+use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 
-pub type Id = *mut Object;
-pub const NIL: Id = std::ptr::null_mut();
+pub type Id = crate::graphics::Id;
+pub const NIL: Id = crate::graphics::NIL;
+
+// AppKit NSCellImagePosition constants
+const NS_NO_IMAGE: isize = 0;
+const NS_IMAGE_ONLY: isize = 1;
+const NS_IMAGE_LEFT: isize = 2;
 
 // Dispatch main queue
 unsafe extern "C" {
@@ -40,21 +51,19 @@ where
 }
 
 extern "C" fn run_dispatch_box(ctx: *mut c_void) {
-    let boxed = unsafe { Box::from_raw(ctx as *mut Box<dyn FnOnce() + Send>) };
-    boxed();
+    // Wrap every main-queue callback in an autorelease pool so zero ObjC temporaries leak.
+    with_autorelease_pool(|| {
+        let boxed = unsafe { Box::from_raw(ctx as *mut Box<dyn FnOnce() + Send>) };
+        boxed();
+    });
 }
 
-pub fn ns_string(s: &str) -> Id {
-    unsafe {
-        let cls = Class::get("NSString").expect("NSString class");
-        let bytes = s.as_ptr() as *const c_void;
-        let obj: Id = msg_send![cls, alloc];
-        let utf8_encoding: usize = 4;
-        msg_send![obj, initWithBytes:bytes length:s.len() encoding:utf8_encoding]
-    }
-}
+// ============================================================================
+// Backward-Compatible Formatting Helpers (preserved for v0.1.0 tests & utilities)
+// ============================================================================
 
 /// Renders a subtle, clean Unicode visual mini-meter/bar (e.g. `[■■■■□□□□]`).
+#[allow(dead_code)]
 pub fn render_bar(pct: f32, width: usize) -> String {
     let clamped = pct.clamp(0.0, 100.0);
     let filled = ((clamped / 100.0) * (width as f32)).round() as usize;
@@ -72,7 +81,7 @@ pub fn render_bar(pct: f32, width: usize) -> String {
     bar
 }
 
-// Menu Item Formatting Helpers
+#[allow(dead_code)]
 pub fn format_header(chip: Option<&str>, model: Option<&str>) -> String {
     match (chip, model) {
         (Some(c), Some(model)) => format!(" {} ({})", c, model),
@@ -82,6 +91,7 @@ pub fn format_header(chip: Option<&str>, model: Option<&str>) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_cpu_temp(temp: Option<f32>) -> String {
     match temp {
         Some(c) => format!("  CPU Temp:        {:.1} °C", c),
@@ -89,6 +99,7 @@ pub fn format_cpu_temp(temp: Option<f32>) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_gpu_temp(temp: Option<f32>) -> String {
     match temp {
         Some(g) => format!("  GPU Temp:        {:.1} °C", g),
@@ -96,17 +107,22 @@ pub fn format_gpu_temp(temp: Option<f32>) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_cpu_load(load_pct: f32) -> String {
     let bar = render_bar(load_pct, 8);
     format!("  Total Load:      {} {:.1}%", bar, load_pct)
 }
 
+#[allow(dead_code)]
 pub fn format_cpu_tiers(tiers: &[TierInfo]) -> String {
     if !tiers.is_empty() {
         let mut parts = Vec::new();
         for t in tiers {
             let freq_ghz = t.freq_mhz as f64 / 1000.0;
-            parts.push(format!("{}-Cores: {:.1}% @ {:.2} GHz", t.label, t.load_pct, freq_ghz));
+            parts.push(format!(
+                "{}-Cores: {:.1}% @ {:.2} GHz",
+                t.label, t.load_pct, freq_ghz
+            ));
         }
         format!("  {}", parts.join("  |  "))
     } else {
@@ -114,6 +130,7 @@ pub fn format_cpu_tiers(tiers: &[TierInfo]) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_power(m: &SystemMetrics) -> String {
     format!(
         "  Power:           CPU {:.2} W | GPU {:.2} W | ANE {:.2} W | SoC {:.2} W",
@@ -121,6 +138,7 @@ pub fn format_power(m: &SystemMetrics) -> String {
     )
 }
 
+#[allow(dead_code)]
 pub fn format_ram(m: &SystemMetrics) -> String {
     let ram_pct = m.ram_pct() as f32;
     let bar = render_bar(ram_pct, 8);
@@ -133,6 +151,7 @@ pub fn format_ram(m: &SystemMetrics) -> String {
     )
 }
 
+#[allow(dead_code)]
 pub fn format_vm_stats(m: &SystemMetrics) -> String {
     if let Some(vm) = m.vm_details {
         format!(
@@ -147,6 +166,7 @@ pub fn format_vm_stats(m: &SystemMetrics) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_pressure(m: &SystemMetrics) -> String {
     match m.memory_pressure_pct {
         Some(p) => {
@@ -164,6 +184,7 @@ pub fn format_pressure(m: &SystemMetrics) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_swap(m: &SystemMetrics) -> String {
     format!(
         "  Swap Usage:      {:.0} MB / {:.0} MB ({:.0}%)",
@@ -173,6 +194,7 @@ pub fn format_swap(m: &SystemMetrics) -> String {
     )
 }
 
+#[allow(dead_code)]
 pub fn format_fans(fans: &[FanInfo]) -> String {
     if fans.is_empty() {
         "  Fans:            Fanless / Silent (0 RPM)".to_string()
@@ -191,6 +213,7 @@ pub fn format_fans(fans: &[FanInfo]) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_battery(m: &SystemMetrics) -> String {
     if let Some(pct) = m.battery_percent {
         let state = if m.is_charging() {
@@ -212,6 +235,7 @@ pub fn format_battery(m: &SystemMetrics) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_disk(m: &SystemMetrics) -> String {
     format!(
         "  Disk I/O:        R: {} | W: {}",
@@ -220,6 +244,7 @@ pub fn format_disk(m: &SystemMetrics) -> String {
     )
 }
 
+#[allow(dead_code)]
 pub fn format_network(m: &SystemMetrics) -> String {
     format!(
         "  Network:         ↓ {} | ↑ {}",
@@ -228,7 +253,351 @@ pub fn format_network(m: &SystemMetrics) -> String {
     )
 }
 
-// Menu Action Tags
+// ============================================================================
+// DashboardSnapshot Adapter & Clipboard Formatter
+// ============================================================================
+
+pub fn render_visibility_from_config(config: &AppConfig) -> RenderVisibility {
+    RenderVisibility {
+        show_charts: config.sections.show_charts,
+        show_per_core: config.sections.show_per_core,
+        show_thermals: config.sections.show_thermals,
+        show_memory: config.sections.show_memory,
+        show_activity: config.sections.show_activity,
+    }
+}
+
+pub fn temp_scale_from_unit(unit: TempUnit) -> TempScale {
+    match unit {
+        TempUnit::Celsius => TempScale::Celsius,
+        TempUnit::Fahrenheit => TempScale::Fahrenheit,
+    }
+}
+
+/// Converts live `(&SystemMetrics, &MetricsHistory, &AppConfig)` into an existing
+/// `DashboardSnapshot` in-place, reusing `HistorySeries` vector capacities.
+pub fn sync_dashboard_snapshot(
+    dst: &mut DashboardSnapshot,
+    m: &SystemMetrics,
+    history: &MetricsHistory,
+    config: &AppConfig,
+) {
+    dst.app_version.clear();
+    dst.app_version.push_str(env!("CARGO_PKG_VERSION"));
+
+    dst.chip_name = m
+        .chip_name
+        .clone()
+        .unwrap_or_else(|| "Apple Silicon".to_string());
+    dst.mac_model = m.mac_model.clone();
+    dst.uptime_secs = m.uptime_secs;
+
+    dst.cpu_load_pct = m.cpu_load_pct;
+    dst.gpu_load_pct = m.gpu_load_pct;
+    dst.gpu_freq_mhz = m.gpu_freq_mhz;
+
+    dst.cores.clear();
+    for c in m.all_cores() {
+        dst.cores.push(CoreSample {
+            label: c.label.clone(),
+            tier: c.tier.clone(),
+            load_pct: c.load_pct,
+            freq_mhz: c.freq_mhz,
+        });
+    }
+
+    dst.cpu_temp_c = m.cpu_temp;
+    dst.cpu_temp_peak_c = m.cpu_temp_max;
+    dst.gpu_temp_c = m.gpu_temp;
+
+    dst.sensors.clear();
+    for s in &m.thermal_sensors {
+        dst.sensors.push(SensorSample {
+            name: s.name.clone(),
+            temp_c: s.temp_c,
+        });
+    }
+
+    const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    dst.memory = MemorySnapshot {
+        ram_used_gb: m.ram_used_gb(),
+        ram_total_gb: m.ram_total_gb(),
+        ram_pct: m.ram_pct() as f32,
+        pressure_pct: m.memory_pressure_pct,
+        wired_gb: m.wired_gb().unwrap_or(0.0),
+        active_gb: m.active_gb().unwrap_or(0.0),
+        compressed_gb: m.compressed_gb().unwrap_or(0.0),
+        free_gb: m.free_gb().unwrap_or(0.0),
+        swap_used_mb: m.swap_used_mb(),
+        swap_total_mb: m.swap_total_mb(),
+        gpu_vram_in_use_gb: m.gpu_mem_in_use_bytes.map(|b| b as f64 / BYTES_PER_GB),
+        gpu_vram_alloc_gb: m.gpu_mem_alloc_bytes.map(|b| b as f64 / BYTES_PER_GB),
+    };
+
+    dst.activity = ActivitySnapshot {
+        soc_power_w: m.soc_power_w,
+        sys_power_w: m.sys_power_w,
+        cpu_power_w: m.cpu_power_w,
+        gpu_power_w: m.gpu_power_w,
+        ane_power_w: m.ane_power_w,
+        ram_power_w: m.ram_power_w,
+        dc_in_power_w: m.dc_in_power_w,
+        fans: m
+            .fans
+            .iter()
+            .map(|f| FanSample {
+                name: f.name.clone(),
+                rpm: f.rpm,
+                max_rpm: f.max_rpm,
+            })
+            .collect(),
+        battery_percent: m.battery_percent,
+        battery_charging: m.is_charging(),
+        battery_plugged: m.is_plugged(),
+        disk_read_bps: m.disk_read_rate(),
+        disk_write_bps: m.disk_write_rate(),
+        net_in_bps: m.net_in_rate(),
+        net_out_bps: m.net_out_rate(),
+    };
+
+    history.cpu_load.copy_ordered_into(&mut dst.history.cpu_load);
+    history
+        .p_core_load
+        .copy_ordered_into(&mut dst.history.p_core_load);
+    history
+        .e_core_load
+        .copy_ordered_into(&mut dst.history.e_core_load);
+    history.gpu_load.copy_ordered_into(&mut dst.history.gpu_load);
+    history
+        .cpu_temp
+        .copy_ordered_into(&mut dst.history.cpu_temp_c);
+    history
+        .gpu_temp
+        .copy_ordered_into(&mut dst.history.gpu_temp_c);
+    history.ram_pct.copy_ordered_into(&mut dst.history.ram_pct);
+    history
+        .memory_pressure
+        .copy_ordered_into(&mut dst.history.memory_pressure);
+    history
+        .soc_power_w
+        .copy_ordered_into(&mut dst.history.soc_power_w);
+    history
+        .disk_read_bps
+        .copy_ordered_into(&mut dst.history.disk_read_bps);
+    history
+        .disk_write_bps
+        .copy_ordered_into(&mut dst.history.disk_write_bps);
+    history
+        .net_in_bps
+        .copy_ordered_into(&mut dst.history.net_in_bps);
+    history
+        .net_out_bps
+        .copy_ordered_into(&mut dst.history.net_out_bps);
+
+    dst.visibility = render_visibility_from_config(config);
+    dst.temp_scale = temp_scale_from_unit(config.temp_unit);
+}
+
+/// Builds a fresh `DashboardSnapshot` from `(&SystemMetrics, &MetricsHistory, &AppConfig)`.
+pub fn build_dashboard_snapshot(
+    m: &SystemMetrics,
+    history: &MetricsHistory,
+    config: &AppConfig,
+) -> DashboardSnapshot {
+    let mut snap = DashboardSnapshot::default();
+    sync_dashboard_snapshot(&mut snap, m, history, config);
+    snap
+}
+
+/// Formats complete v2.0.0 telemetry text for clipboard copy in the active °C/°F unit.
+pub fn format_clipboard_telemetry(m: &SystemMetrics, config: &AppConfig) -> String {
+    let unit = config.temp_unit;
+    let sym = unit.symbol();
+    let fmt_t = |opt: Option<f32>| -> String {
+        match opt {
+            Some(c) => format!("{:.1} {}", unit.convert(c), sym),
+            None => "N/A".to_string(),
+        }
+    };
+
+    let mut out = format!("--- MacMon v{} Telemetry ---\n", env!("CARGO_PKG_VERSION"));
+
+    if let Some(ref c) = m.chip_name {
+        out.push_str(&format!("Hardware: {}\n", c));
+    }
+    if let Some(ref model) = m.mac_model {
+        out.push_str(&format!("Model: {}\n", model));
+    }
+    if let Some(up) = m.uptime_secs {
+        out.push_str(&format!("Uptime: {}\n", SystemMetrics::format_uptime(up)));
+    }
+
+    // Thermals
+    let cpu_peak_str = match (m.cpu_temp, m.cpu_temp_max) {
+        (Some(avg), Some(pk)) if (pk - avg).abs() >= 0.5 => {
+            format!(" (Peak {:.1} {})", unit.convert(pk), sym)
+        }
+        _ => String::new(),
+    };
+    out.push_str(&format!(
+        "CPU Temp: {}{} | GPU Temp: {}\n",
+        fmt_t(m.cpu_temp),
+        cpu_peak_str,
+        fmt_t(m.gpu_temp)
+    ));
+    if !m.thermal_sensors.is_empty() {
+        let sensor_parts: Vec<String> = m
+            .thermal_sensors
+            .iter()
+            .map(|s| format!("{}: {:.1} {}", s.name, unit.convert(s.temp_c), sym))
+            .collect();
+        out.push_str(&format!("Sensors: {}\n", sensor_parts.join(" | ")));
+    }
+
+    // Processor & GPU
+    out.push_str(&format!("CPU Load: {:.1}%\n", m.cpu_load_pct));
+    for tier in &m.tiers {
+        out.push_str(&format!(
+            "  {}-Cores: {:.1}% @ {:.2} GHz\n",
+            tier.label,
+            tier.load_pct,
+            tier.freq_mhz as f64 / 1000.0
+        ));
+        if !tier.cores.is_empty() {
+            let core_parts: Vec<String> = tier
+                .cores
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}: {:.0}% @ {:.2} GHz",
+                        c.label,
+                        c.load_pct,
+                        c.freq_mhz as f64 / 1000.0
+                    )
+                })
+                .collect();
+            out.push_str(&format!("    {}\n", core_parts.join(" | ")));
+        }
+    }
+
+    if m.gpu_freq_mhz > 0 {
+        out.push_str(&format!(
+            "GPU: {:.1}% @ {:.2} GHz",
+            m.gpu_load_pct,
+            m.gpu_freq_mhz as f64 / 1000.0
+        ));
+    } else {
+        out.push_str(&format!("GPU: {:.1}%", m.gpu_load_pct));
+    }
+    match (m.gpu_mem_in_use_bytes, m.gpu_mem_alloc_bytes) {
+        (Some(used), Some(alloc)) => {
+            out.push_str(&format!(
+                " | VRAM: {} in use / {} alloc\n",
+                SystemMetrics::format_bytes(used),
+                SystemMetrics::format_bytes(alloc)
+            ));
+        }
+        (Some(used), None) => {
+            out.push_str(&format!(" | VRAM: {}\n", SystemMetrics::format_bytes(used)));
+        }
+        _ => out.push('\n'),
+    }
+
+    // Power Rails
+    let dc_str = match m.dc_in_power_w {
+        Some(dc) => format!(" | DC In {:.2} W", dc),
+        None => String::new(),
+    };
+    out.push_str(&format!(
+        "Power: CPU {:.2} W | GPU {:.2} W | ANE {:.2} W | RAM {:.2} W | SoC {:.2} W | Sys {:.2} W{}\n",
+        m.cpu_power_w,
+        m.gpu_power_w,
+        m.ane_power_w,
+        m.ram_power_w,
+        m.soc_power_w,
+        m.sys_power_w,
+        dc_str
+    ));
+
+    // Memory & Swap
+    out.push_str(&format!(
+        "RAM: {:.2} GB / {:.2} GB ({:.1}%)\n",
+        m.ram_used_gb(),
+        m.ram_total_gb(),
+        m.ram_pct()
+    ));
+    if let Some(vm) = m.vm_details {
+        out.push_str(&format!(
+            "Mach VM: Wired {:.2} GB | Active {:.2} GB | Compressed {:.2} GB | Free {:.2} GB\n",
+            vm.wired_gb(),
+            vm.active_gb(),
+            vm.compressed_gb(),
+            vm.free_gb()
+        ));
+    }
+    out.push_str(&format!(
+        "Swap: {:.0} MB / {:.0} MB ({:.1}%)\n",
+        m.swap_used_mb(),
+        m.swap_total_mb(),
+        m.swap_pct()
+    ));
+    if let Some(p) = m.memory_pressure_pct {
+        out.push_str(&format!("Pressure: {}%\n", p));
+    }
+
+    // Fans
+    if m.fans.is_empty() {
+        out.push_str("Fans: Fanless / Silent\n");
+    } else {
+        let parts: Vec<String> = m
+            .fans
+            .iter()
+            .map(|f| {
+                if let Some(max) = f.max_rpm {
+                    format!("{}: {} RPM (max {})", f.name, f.rpm, max)
+                } else {
+                    format!("{}: {} RPM", f.name, f.rpm)
+                }
+            })
+            .collect();
+        out.push_str(&format!("Fans: {}\n", parts.join(" | ")));
+    }
+
+    // Battery
+    if let Some(pct) = m.battery_percent {
+        out.push_str(&format!(
+            "Battery: {}% (Charging: {}, Plugged: {}{})\n",
+            pct,
+            m.is_charging(),
+            m.is_plugged(),
+            match m.dc_in_power_w {
+                Some(dc) => format!(" | DC In: {:.1} W", dc),
+                None => String::new(),
+            }
+        ));
+    } else {
+        out.push_str("Battery: N/A (Desktop / AC)\n");
+    }
+
+    // Disk & Network
+    out.push_str(&format!(
+        "Disk I/O: R: {} | W: {}\n",
+        SystemMetrics::format_rate(m.disk_read_rate()),
+        SystemMetrics::format_rate(m.disk_write_rate())
+    ));
+    out.push_str(&format!(
+        "Network: ↓ {} | ↑ {}\n",
+        SystemMetrics::format_rate(m.net_in_rate()),
+        SystemMetrics::format_rate(m.net_out_rate())
+    ));
+
+    out
+}
+
+// ============================================================================
+// Menu Action Tags & Pure Config Action Dispatcher
+// ============================================================================
+
 pub const TAG_STYLE_COMPACT: isize = 101;
 pub const TAG_STYLE_ICONS: isize = 102;
 pub const TAG_STYLE_MINIMAL: isize = 103;
@@ -243,50 +612,208 @@ pub const TAG_COPY_STATS: isize = 301;
 pub const TAG_PURGE_MEMORY: isize = 302;
 pub const TAG_LAUNCH_AT_LOGIN: isize = 303;
 
+// Menu Bar Metric Toggles
+pub const TAG_MB_MINI_GRAPH: isize = 401;
+pub const TAG_MB_TEMP: isize = 402;
+pub const TAG_MB_CPU_LOAD: isize = 403;
+pub const TAG_MB_RAM: isize = 404;
+pub const TAG_MB_SWAP: isize = 405;
+pub const TAG_MB_POWER: isize = 406;
+
+// Dropdown Section Toggles
+pub const TAG_SEC_CHARTS: isize = 501;
+pub const TAG_SEC_PER_CORE: isize = 502;
+pub const TAG_SEC_THERMALS: isize = 503;
+pub const TAG_SEC_MEMORY: isize = 504;
+pub const TAG_SEC_ACTIVITY: isize = 505;
+
+// Temperature Unit Toggles
+pub const TAG_TEMP_CELSIUS: isize = 601;
+pub const TAG_TEMP_FAHRENHEIT: isize = 602;
+
+/// Applies a settings menu action tag to `config`. Returns `true` if `config` was handled.
+pub fn apply_config_action(config: &mut AppConfig, tag: isize) -> bool {
+    match tag {
+        TAG_STYLE_COMPACT => config.style = DisplayStyle::Compact,
+        TAG_STYLE_ICONS => config.style = DisplayStyle::WithIcons,
+        TAG_STYLE_MINIMAL => config.style = DisplayStyle::Minimal,
+        TAG_STYLE_DETAILED => config.style = DisplayStyle::Detailed,
+
+        TAG_INTERVAL_1S => config.interval_secs = 1,
+        TAG_INTERVAL_2S => config.interval_secs = 2,
+        TAG_INTERVAL_3S => config.interval_secs = 3,
+        TAG_INTERVAL_5S => config.interval_secs = 5,
+
+        TAG_MB_MINI_GRAPH => config.menubar.show_mini_graph = !config.menubar.show_mini_graph,
+        TAG_MB_TEMP => config.menubar.show_temp = !config.menubar.show_temp,
+        TAG_MB_CPU_LOAD => config.menubar.show_cpu_load = !config.menubar.show_cpu_load,
+        TAG_MB_RAM => config.menubar.show_ram = !config.menubar.show_ram,
+        TAG_MB_SWAP => config.menubar.show_swap = !config.menubar.show_swap,
+        TAG_MB_POWER => config.menubar.show_power = !config.menubar.show_power,
+
+        TAG_SEC_CHARTS => config.sections.show_charts = !config.sections.show_charts,
+        TAG_SEC_PER_CORE => config.sections.show_per_core = !config.sections.show_per_core,
+        TAG_SEC_THERMALS => config.sections.show_thermals = !config.sections.show_thermals,
+        TAG_SEC_MEMORY => config.sections.show_memory = !config.sections.show_memory,
+        TAG_SEC_ACTIVITY => config.sections.show_activity = !config.sections.show_activity,
+
+        TAG_TEMP_CELSIUS => config.temp_unit = TempUnit::Celsius,
+        TAG_TEMP_FAHRENHEIT => config.temp_unit = TempUnit::Fahrenheit,
+
+        _ => return false,
+    }
+    true
+}
+
+// ============================================================================
+// Lazy Dropdown Rendering Coordinator (Testable & Zero-Work While Menu Closed)
+// ============================================================================
+
+/// Coordinates lazy dropdown snapshot synchronization so ZERO dropdown snapshot
+/// rebuilds or `NSView` repaints occur while the menu is closed.
+pub struct LazyRenderState {
+    pub menu_is_open: AtomicBool,
+    pub needs_redraw: AtomicBool,
+    pub dropdown_redraw_count: AtomicU64,
+    pub history: MetricsHistory,
+    pub latest_metrics: Option<SystemMetrics>,
+    pub shared_snapshot: Arc<Mutex<DashboardSnapshot>>,
+}
+
+impl LazyRenderState {
+    pub fn new(config: &AppConfig) -> Self {
+        let mut initial = DashboardSnapshot::default();
+        initial.app_version = env!("CARGO_PKG_VERSION").to_string();
+        initial.visibility = render_visibility_from_config(config);
+        initial.temp_scale = temp_scale_from_unit(config.temp_unit);
+
+        Self {
+            menu_is_open: AtomicBool::new(false),
+            needs_redraw: AtomicBool::new(true),
+            dropdown_redraw_count: AtomicU64::new(0),
+            history: MetricsHistory::new(),
+            latest_metrics: None,
+            shared_snapshot: Arc::new(Mutex::new(initial)),
+        }
+    }
+
+    pub fn is_menu_open(&self) -> bool {
+        self.menu_is_open.load(Ordering::SeqCst)
+    }
+
+    pub fn dropdown_redraws(&self) -> u64 {
+        self.dropdown_redraw_count.load(Ordering::SeqCst)
+    }
+
+    /// Records a new metrics tick.
+    ///
+    /// Returns `true` ONLY when the menu is currently open and the caller must
+    /// update card frames and invalidate visible card `NSView`s. When closed,
+    /// performs ZERO snapshot rebuilds and returns `false`.
+    pub fn on_metrics_tick(&mut self, m: SystemMetrics, config: &AppConfig) -> bool {
+        self.history.push(&m);
+        self.latest_metrics = Some(m);
+        self.needs_redraw.store(true, Ordering::SeqCst);
+
+        if self.is_menu_open() {
+            self.sync_snapshot_now(config);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Called when `NSMenuDelegate::menuWillOpen:` fires.
+    /// Marks menu open and immediately pushes the latest `DashboardSnapshot`.
+    pub fn on_menu_will_open(&mut self, config: &AppConfig) -> bool {
+        self.menu_is_open.store(true, Ordering::SeqCst);
+        if self.needs_redraw.load(Ordering::SeqCst) || self.dropdown_redraws() == 0 {
+            self.sync_snapshot_now(config);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Called when `NSMenuDelegate::menuDidClose:` fires.
+    pub fn on_menu_did_close(&mut self) {
+        self.menu_is_open.store(false, Ordering::SeqCst);
+    }
+
+    /// Marks dropdown preferences dirty after a config change; syncs immediately only if open.
+    pub fn on_config_changed(&mut self, config: &AppConfig) -> bool {
+        self.needs_redraw.store(true, Ordering::SeqCst);
+        if self.is_menu_open() {
+            self.sync_snapshot_now(config);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_snapshot_now(&mut self, config: &AppConfig) {
+        let mut guard = match self.shared_snapshot.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(ref m) = self.latest_metrics {
+            sync_dashboard_snapshot(&mut guard, m, &self.history, config);
+        } else {
+            guard.app_version = env!("CARGO_PKG_VERSION").to_string();
+            guard.visibility = render_visibility_from_config(config);
+            guard.temp_scale = temp_scale_from_unit(config.temp_unit);
+        }
+        self.needs_redraw.store(false, Ordering::SeqCst);
+        self.dropdown_redraw_count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+// ============================================================================
+// Global Shared State & TrayUi (AppKit NSStatusItem + Custom NSView Cards)
+// ============================================================================
+
 pub static SHARED_INTERVAL_SECS: AtomicU64 = AtomicU64::new(2);
 pub static SHARED_TRAY: OnceLock<Arc<Mutex<TrayUi>>> = OnceLock::new();
 
 pub struct TrayUi {
     pub _status_item: Id,
     pub status_button: Id,
-    pub _menu: Id,
+    pub menu: Id,
+    pub _action_handler: Id,
 
-    // Dynamic menu item pointers
-    pub item_header: Id,
+    // 5 graphical dashboard cards (indexed by CardKind 0..5)
+    pub card_items: [Id; 5],
+    pub card_views: [Id; 5],
 
-    // Thermals
-    pub item_cpu_temp: Id,
-    pub item_gpu_temp: Id,
-
-    // Processor
-    pub item_cpu_load: Id,
-    pub item_cpu_tiers: Id,
-    pub item_power: Id,
-
-    // Memory
-    pub item_ram: Id,
-    pub item_vm_stats: Id,
-    pub item_pressure: Id,
-    pub item_swap: Id,
+    // Action items
     pub item_purge: Id,
-
-    // Hardware & Activity
-    pub item_fans: Id,
-    pub item_battery: Id,
-    pub item_disk: Id,
-    pub item_net: Id,
-
-    // Quick Actions
     pub _item_copy_stats: Id,
-
-    // Launch at login item
     pub item_launch_at_login: Id,
 
-    // Style items
+    // Display Style items
     pub item_style_compact: Id,
     pub item_style_icons: Id,
     pub item_style_minimal: Id,
     pub item_style_detailed: Id,
+
+    // Menu Bar Metrics items
+    pub item_mb_mini_graph: Id,
+    pub item_mb_temp: Id,
+    pub item_mb_cpu_load: Id,
+    pub item_mb_ram: Id,
+    pub item_mb_swap: Id,
+    pub item_mb_power: Id,
+
+    // Dropdown Sections items
+    pub item_sec_charts: Id,
+    pub item_sec_per_core: Id,
+    pub item_sec_thermals: Id,
+    pub item_sec_memory: Id,
+    pub item_sec_activity: Id,
+
+    // Temperature Unit items
+    pub item_temp_celsius: Id,
+    pub item_temp_fahrenheit: Id,
 
     // Interval items
     pub item_interval_1s: Id,
@@ -294,99 +821,96 @@ pub struct TrayUi {
     pub item_interval_3s: Id,
     pub item_interval_5s: Id,
 
-    // App state
+    // App state & lazy rendering state
     pub config: AppConfig,
-    pub latest_metrics: Option<SystemMetrics>,
+    pub render_state: LazyRenderState,
+    menubar_cpu_scratch: Vec<f32>,
 }
 
 unsafe impl Send for TrayUi {}
 unsafe impl Sync for TrayUi {}
 
+impl Drop for TrayUi {
+    fn drop(&mut self) {
+        with_autorelease_pool(|| unsafe {
+            if !self.menu.is_null() {
+                let _: () = msg_send![self.menu, setDelegate: NIL];
+            }
+            if !self._status_item.is_null() {
+                let _: () = msg_send![self._status_item, release];
+                self._status_item = NIL;
+            }
+            if !self._action_handler.is_null() {
+                let _: () = msg_send![self._action_handler, release];
+                self._action_handler = NIL;
+            }
+        });
+    }
+}
+
 impl TrayUi {
     pub fn new(config: AppConfig) -> Self {
-        unsafe {
+        with_autorelease_pool(|| unsafe {
             // Ensure application icon is recognized cleanly by macOS
             setup_app_icon();
 
-            // Register Action Handler Class
+            // Register Action Handler + NSMenuDelegate Class
             register_action_handler_class();
 
-            let handler_cls = Class::get("MacMonActionHandler").unwrap();
+            let handler_cls = Class::get("MacMonActionHandler").expect("MacMonActionHandler");
             let handler: Id = msg_send![handler_cls, alloc];
             let handler: Id = msg_send![handler, init];
 
-            // 1. Status Item in macOS menu bar
-            let status_bar_cls = Class::get("NSStatusBar").unwrap();
+            // 1. Status Item in macOS menu bar (retain explicitly because we drain this pool)
+            let status_bar_cls = Class::get("NSStatusBar").expect("NSStatusBar");
             let status_bar: Id = msg_send![status_bar_cls, systemStatusBar];
             let status_item: Id = msg_send![status_bar, statusItemWithLength: -1.0f64];
+            let _: Id = msg_send![status_item, retain];
 
             let button: Id = msg_send![status_item, button];
 
-            // Set monospaced digit font on status button so width doesn't jitter
-            let font_cls = Class::get("NSFont").unwrap();
-            let font: Id = msg_send![font_cls, monospacedDigitSystemFontOfSize:12.5f64 weight:0.0f64];
+            // Monospaced digit font prevents horizontal menu bar width jitter
+            let font = ns_font(12.5, FONT_WEIGHT_REGULAR, true);
             let _: () = msg_send![button, setFont: font];
 
-            let initial_title = ns_string("macmon...");
+            let initial_title = ns_string_auto("macmon...");
             let _: () = msg_send![button, setTitle: initial_title];
 
-            // 2. Menu Structure
-            let menu_cls = Class::get("NSMenu").unwrap();
-            let item_cls = Class::get("NSMenuItem").unwrap();
+            // 2. Root NSMenu + NSMenuDelegate for lazy rendering
+            let menu_cls = Class::get("NSMenu").expect("NSMenu");
+            let item_cls = Class::get("NSMenuItem").expect("NSMenuItem");
 
             let menu: Id = msg_send![menu_cls, alloc];
             let menu: Id = msg_send![menu, init];
-            let _: () = msg_send![menu, setAutoenablesItems: 0isize]; // NO
+            let menu: Id = msg_send![menu, autorelease];
+            let _: () = msg_send![menu, setAutoenablesItems: NO as BOOL];
+            let _: () = msg_send![menu, setDelegate: handler];
 
-            let empty_key = ns_string("");
+            // 3. Lazy render state + 5 custom native Retina NSView dashboard cards
+            let render_state = LazyRenderState::new(&config);
+            let vis = render_visibility_from_config(&config);
+            let mut card_items = [NIL; 5];
+            let mut card_views = [NIL; 5];
 
-            // Header Item (Mac Model / Chip info)
-            let item_header = add_section_header(menu, " Mac System Monitor");
-
-            add_separator(menu);
-
-            // THERMALS Section
-            add_section_header(menu, "THERMALS");
-            let item_cpu_temp = add_info_item(menu, "  CPU Temp:        --");
-            let item_gpu_temp = add_info_item(menu, "  GPU Temp:        --");
-
-            add_separator(menu);
-
-            // PROCESSOR Section
-            add_section_header(menu, "PROCESSOR");
-            let item_cpu_load = add_info_item(menu, "  Total Load:      [□□□□□□□□] --%");
-            let item_cpu_tiers = add_info_item(menu, "  Cores:           --");
-            let item_power = add_info_item(menu, "  Power:           --");
+            for kind in CardKind::ALL {
+                let idx = kind.as_tag() as usize;
+                let view =
+                    graphics::create_card_view(kind, Arc::clone(&render_state.shared_snapshot));
+                let hidden = !kind.is_visible(vis);
+                let item = add_card_item(menu, view, hidden);
+                card_views[idx] = view;
+                card_items[idx] = item;
+            }
 
             add_separator(menu);
 
-            // MEMORY Section
-            add_section_header(menu, "MEMORY");
-            let item_ram = add_info_item(menu, "  RAM Usage:       [□□□□□□□□] --");
-            let item_vm_stats = add_info_item(menu, "  Mach VM:         --");
-            let item_pressure = add_info_item(menu, "  Pressure:        [□□□□□□□□] --");
-            let item_swap = add_info_item(menu, "  Swap Usage:      --");
-
-            // Purge Inactive Memory Action
+            // 4. Quick Actions
             let item_purge = add_action_item(
                 menu,
                 handler,
                 "🧹 Purge Inactive Memory",
                 TAG_PURGE_MEMORY,
             );
-
-            add_separator(menu);
-
-            // HARDWARE & ACTIVITY Section
-            add_section_header(menu, "HARDWARE & ACTIVITY");
-            let item_fans = add_info_item(menu, "  Fans:            --");
-            let item_battery = add_info_item(menu, "  Battery:         --");
-            let item_disk = add_info_item(menu, "  Disk I/O:        --");
-            let item_net = add_info_item(menu, "  Network:         --");
-
-            add_separator(menu);
-
-            // Quick Copy Action
             let item_copy_stats = add_action_item(
                 menu,
                 handler,
@@ -396,16 +920,8 @@ impl TrayUi {
 
             add_separator(menu);
 
-            // Display Style Submenu
-            let style_parent: Id = msg_send![item_cls, alloc];
-            let style_title = ns_string("Display Style");
-            let style_parent: Id = msg_send![style_parent, initWithTitle:style_title action:NIL keyEquivalent:empty_key];
-            let style_menu: Id = msg_send![menu_cls, alloc];
-            let style_menu: Id = msg_send![style_menu, init];
-            let _: () = msg_send![style_menu, setAutoenablesItems: 0isize];
-            let _: () = msg_send![style_parent, setSubmenu: style_menu];
-            let _: () = msg_send![menu, addItem: style_parent];
-
+            // 5. Display Style Submenu
+            let style_menu = add_submenu(menu, "Display Style");
             let item_style_compact = add_action_item(
                 style_menu,
                 handler,
@@ -427,20 +943,61 @@ impl TrayUi {
             let item_style_detailed = add_action_item(
                 style_menu,
                 handler,
-                "Detailed  (CPU 42°C 12% | RAM 8.2G)",
+                "Detailed  (CPU: 42°C 12% | RAM: 8.2G)",
                 TAG_STYLE_DETAILED,
             );
 
-            // Interval Submenu
-            let interval_parent: Id = msg_send![item_cls, alloc];
-            let interval_title = ns_string("Update Interval");
-            let interval_parent: Id = msg_send![interval_parent, initWithTitle:interval_title action:NIL keyEquivalent:empty_key];
-            let interval_menu: Id = msg_send![menu_cls, alloc];
-            let interval_menu: Id = msg_send![interval_menu, init];
-            let _: () = msg_send![interval_menu, setAutoenablesItems: 0isize];
-            let _: () = msg_send![interval_parent, setSubmenu: interval_menu];
-            let _: () = msg_send![menu, addItem: interval_parent];
+            // 6. Menu Bar Metrics Submenu
+            let menubar_menu = add_submenu(menu, "Menu Bar Metrics");
+            let item_mb_mini_graph = add_action_item(
+                menubar_menu,
+                handler,
+                "Mini-Graph Widget",
+                TAG_MB_MINI_GRAPH,
+            );
+            let item_mb_temp =
+                add_action_item(menubar_menu, handler, "CPU Temperature", TAG_MB_TEMP);
+            let item_mb_cpu_load =
+                add_action_item(menubar_menu, handler, "CPU Load", TAG_MB_CPU_LOAD);
+            let item_mb_ram = add_action_item(menubar_menu, handler, "RAM Usage", TAG_MB_RAM);
+            let item_mb_swap = add_action_item(menubar_menu, handler, "Swap Usage", TAG_MB_SWAP);
+            let item_mb_power =
+                add_action_item(menubar_menu, handler, "SoC Power", TAG_MB_POWER);
 
+            // 7. Dropdown Sections Submenu
+            let sections_menu = add_submenu(menu, "Dropdown Sections");
+            let item_sec_charts =
+                add_action_item(sections_menu, handler, "History Charts", TAG_SEC_CHARTS);
+            let item_sec_per_core =
+                add_action_item(sections_menu, handler, "Per-Core Bars", TAG_SEC_PER_CORE);
+            let item_sec_thermals = add_action_item(
+                sections_menu,
+                handler,
+                "Detailed Thermals",
+                TAG_SEC_THERMALS,
+            );
+            let item_sec_memory = add_action_item(
+                sections_menu,
+                handler,
+                "Memory & Pressure",
+                TAG_SEC_MEMORY,
+            );
+            let item_sec_activity = add_action_item(
+                sections_menu,
+                handler,
+                "Power & Activity",
+                TAG_SEC_ACTIVITY,
+            );
+
+            // 8. Temperature Unit Submenu
+            let temp_menu = add_submenu(menu, "Temperature Unit");
+            let item_temp_celsius =
+                add_action_item(temp_menu, handler, "Celsius (°C)", TAG_TEMP_CELSIUS);
+            let item_temp_fahrenheit =
+                add_action_item(temp_menu, handler, "Fahrenheit (°F)", TAG_TEMP_FAHRENHEIT);
+
+            // 9. Update Interval Submenu
+            let interval_menu = add_submenu(menu, "Update Interval");
             let item_interval_1s =
                 add_action_item(interval_menu, handler, "1 second", TAG_INTERVAL_1S);
             let item_interval_2s = add_action_item(
@@ -460,7 +1017,7 @@ impl TrayUi {
 
             add_separator(menu);
 
-            // Launch at Login
+            // 10. Launch at Login
             let item_launch_at_login = add_action_item(
                 menu,
                 handler,
@@ -470,43 +1027,34 @@ impl TrayUi {
 
             add_separator(menu);
 
-            // Quit item
+            // 11. Quit item (⌘Q)
             let quit_item: Id = msg_send![item_cls, alloc];
-            let quit_title = ns_string("Quit MacMon");
-            let q_key = ns_string("q");
-            let quit_item: Id = msg_send![quit_item, initWithTitle:quit_title action:sel!(terminate:) keyEquivalent:q_key];
+            let quit_title = ns_string_auto("Quit MacMon");
+            let q_key = ns_string_auto("q");
+            let quit_item: Id = msg_send![
+                quit_item,
+                initWithTitle: quit_title
+                action: sel!(terminate:)
+                keyEquivalent: q_key
+            ];
+            let quit_item: Id = msg_send![quit_item, autorelease];
             let _: () = msg_send![menu, addItem: quit_item];
 
-            // Attach menu to status item
+            // Attach menu to status item (retains `menu`)
             let _: () = msg_send![status_item, setMenu: menu];
 
-            SHARED_INTERVAL_SECS.store(config.interval_secs, Ordering::SeqCst);
+            SHARED_INTERVAL_SECS.store(config.interval_secs.max(1), Ordering::SeqCst);
 
             let tray = Self {
                 _status_item: status_item,
                 status_button: button,
-                _menu: menu,
+                menu,
+                _action_handler: handler,
 
-                item_header,
+                card_items,
+                card_views,
 
-                item_cpu_temp,
-                item_gpu_temp,
-
-                item_cpu_load,
-                item_cpu_tiers,
-                item_power,
-
-                item_ram,
-                item_vm_stats,
-                item_pressure,
-                item_swap,
                 item_purge,
-
-                item_fans,
-                item_battery,
-                item_disk,
-                item_net,
-
                 _item_copy_stats: item_copy_stats,
                 item_launch_at_login,
 
@@ -515,214 +1063,182 @@ impl TrayUi {
                 item_style_minimal,
                 item_style_detailed,
 
+                item_mb_mini_graph,
+                item_mb_temp,
+                item_mb_cpu_load,
+                item_mb_ram,
+                item_mb_swap,
+                item_mb_power,
+
+                item_sec_charts,
+                item_sec_per_core,
+                item_sec_thermals,
+                item_sec_memory,
+                item_sec_activity,
+
+                item_temp_celsius,
+                item_temp_fahrenheit,
+
                 item_interval_1s,
                 item_interval_2s,
                 item_interval_3s,
                 item_interval_5s,
 
                 config,
-                latest_metrics: None,
+                render_state,
+                menubar_cpu_scratch: Vec::with_capacity(crate::history::HISTORY_CAPACITY),
             };
 
             tray.update_checkmarks();
             tray
-        }
+        })
     }
 
+    /// Processes a new telemetry tick.
+    ///
+    /// Always updates `MetricsHistory` and the compact menu bar status item.
+    /// Only rebuilds `DashboardSnapshot` and invalidates dropdown `NSView` cards
+    /// when `menu_is_open` is `true` (strict lazy rendering).
     pub fn update_metrics(&mut self, m: SystemMetrics) {
-        unsafe {
-            // Status bar title
-            let title = m.format_title(self.config.style);
-            let ns_title = ns_string(&title);
+        with_autorelease_pool(|| {
+            let should_redraw_dropdown = self.render_state.on_metrics_tick(m, &self.config);
+            self.update_status_item();
+            if should_redraw_dropdown {
+                self.refresh_visible_cards();
+            }
+        });
+    }
+
+    /// Updates ONLY the compact macOS menu bar status button (title + optional template mini-graph).
+    pub fn update_status_item(&mut self) {
+        with_autorelease_pool(|| unsafe {
+            let Some(ref m) = self.render_state.latest_metrics else {
+                return;
+            };
+
+            let title = m.format_title_with_config(&self.config);
+            let ns_title = ns_string_auto(&title);
             let _: () = msg_send![self.status_button, setTitle: ns_title];
 
-            // 1. Header (Hardware / Chip info)
-            let hw_title = format_header(m.chip_name.as_deref(), m.mac_model.as_deref());
-            set_item_title(self.item_header, &hw_title);
-
-            // 2. Thermals
-            let cpu_temp_str = format_cpu_temp(m.cpu_temp);
-            set_item_title(self.item_cpu_temp, &cpu_temp_str);
-
-            let gpu_temp_str = format_gpu_temp(m.gpu_temp);
-            set_item_title(self.item_gpu_temp, &gpu_temp_str);
-
-            // 3. Processor
-            let load_str = format_cpu_load(m.cpu_load_pct);
-            set_item_title(self.item_cpu_load, &load_str);
-
-            let tiers_str = format_cpu_tiers(&m.tiers);
-            set_item_title(self.item_cpu_tiers, &tiers_str);
-
-            let power_str = format_power(&m);
-            set_item_title(self.item_power, &power_str);
-
-            // 4. Memory
-            let ram_str = format_ram(&m);
-            set_item_title(self.item_ram, &ram_str);
-
-            let vm_str = format_vm_stats(&m);
-            set_item_title(self.item_vm_stats, &vm_str);
-
-            let pressure_str = format_pressure(&m);
-            set_item_title(self.item_pressure, &pressure_str);
-
-            let swap_str = format_swap(&m);
-            set_item_title(self.item_swap, &swap_str);
-
-            // 5. Hardware & Activity
-            let fans_str = format_fans(&m.fans);
-            set_item_title(self.item_fans, &fans_str);
-
-            let battery_str = format_battery(&m);
-            set_item_title(self.item_battery, &battery_str);
-
-            let disk_str = format_disk(&m);
-            set_item_title(self.item_disk, &disk_str);
-
-            let net_str = format_network(&m);
-            set_item_title(self.item_net, &net_str);
-
-            self.latest_metrics = Some(m);
-        }
-    }
-
-    pub fn set_style(&mut self, style: DisplayStyle) {
-        self.config.style = style;
-        self.config.save();
-        self.update_checkmarks();
-        if let Some(ref m) = self.latest_metrics {
-            unsafe {
-                let title = m.format_title(self.config.style);
-                let ns_title = ns_string(&title);
-                let _: () = msg_send![self.status_button, setTitle: ns_title];
+            if self.config.menubar.show_mini_graph {
+                self.render_state
+                    .history
+                    .cpu_load
+                    .copy_ordered_into(&mut self.menubar_cpu_scratch);
+                let img = graphics::render_menubar_widget_image(
+                    &self.menubar_cpu_scratch,
+                    m.cpu_load_pct,
+                    m.ram_pct() as f32,
+                );
+                let _: () = msg_send![self.status_button, setImage: img];
+                let pos = if title.is_empty() {
+                    NS_IMAGE_ONLY
+                } else {
+                    NS_IMAGE_LEFT
+                };
+                let _: () = msg_send![self.status_button, setImagePosition: pos];
+            } else {
+                let _: () = msg_send![self.status_button, setImage: NIL];
+                let _: () = msg_send![self.status_button, setImagePosition: NS_NO_IMAGE];
             }
-        }
+        });
     }
 
-    pub fn set_interval(&mut self, secs: u64) {
-        self.config.interval_secs = secs;
+    /// Updates section `NSMenuItem` visibility, card frame heights, and marks visible cards dirty.
+    fn refresh_visible_cards(&self) {
+        with_autorelease_pool(|| unsafe {
+            let snapshot = match self.render_state.shared_snapshot.lock() {
+                Ok(g) => g.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+
+            let vis = snapshot.visibility;
+            for kind in CardKind::ALL {
+                let idx = kind.as_tag() as usize;
+                let item = self.card_items[idx];
+                let view = self.card_views[idx];
+                let visible = kind.is_visible(vis);
+                if !item.is_null() {
+                    let _: () = msg_send![item, setHidden: if visible { NO } else { YES }];
+                }
+                if visible && !view.is_null() {
+                    graphics::update_card_frame(view, &snapshot);
+                    graphics::invalidate_card_view(view);
+                }
+            }
+        });
+    }
+
+    pub fn handle_menu_will_open(&mut self) {
+        with_autorelease_pool(|| {
+            let _ = self.render_state.on_menu_will_open(&self.config);
+            self.update_checkmarks();
+            self.refresh_visible_cards();
+        });
+    }
+
+    pub fn handle_menu_did_close(&mut self) {
+        self.render_state.on_menu_did_close();
+    }
+
+    pub fn handle_config_tag(&mut self, tag: isize) {
+        if !apply_config_action(&mut self.config, tag) {
+            return;
+        }
         self.config.save();
-        SHARED_INTERVAL_SECS.store(secs, Ordering::SeqCst);
+        SHARED_INTERVAL_SECS.store(self.config.interval_secs.max(1), Ordering::SeqCst);
         self.update_checkmarks();
+        self.update_status_item();
+        if self.render_state.on_config_changed(&self.config) {
+            self.refresh_visible_cards();
+        }
     }
 
     pub fn copy_stats_to_clipboard(&self) {
-        if let Some(ref m) = self.latest_metrics {
-            let hw_line = match (&m.chip_name, &m.mac_model) {
-                (Some(c), Some(model)) => format!("Hardware: {}\nModel: {}\n", c, model),
-                (Some(c), None) => format!("Hardware: {}\n", c),
-                (None, Some(model)) => format!("Model: {}\n", model),
-                (None, None) => String::new(),
-            };
-
-            let fans_line = if m.fans.is_empty() {
-                "Fans: Fanless / Silent\n".to_string()
-            } else {
-                let parts: Vec<String> = m.fans.iter().map(|f| format!("{}: {} RPM", f.name, f.rpm)).collect();
-                format!("Fans: {}\n", parts.join(" | "))
-            };
-
-            let battery_line = if let Some(pct) = m.battery_percent {
-                format!(
-                    "Battery: {}% (Charging: {}, Plugged: {}{})\n",
-                    pct,
-                    m.is_charging(),
-                    m.is_plugged(),
-                    match m.dc_in_power_w {
-                        Some(dc) => format!(" | DC In: {:.1} W", dc),
-                        None => String::new(),
-                    }
-                )
-            } else {
-                "Battery: N/A (Desktop / AC)\n".to_string()
-            };
-
-            let vm_line = if let Some(vm) = m.vm_details {
-                format!(
-                    "Mach VM: Wired {:.2} GB | Active {:.2} GB | Compressed {:.2} GB | Free {:.2} GB\n",
-                    vm.wired_gb(),
-                    vm.active_gb(),
-                    vm.compressed_gb(),
-                    vm.free_gb()
-                )
-            } else {
-                String::new()
-            };
-
-            let text = format!(
-                "--- MacMon Telemetry ---\n\
-                 {}\
-                 CPU Temp: {:.1} °C (GPU: {})\n\
-                 CPU Load: {:.1}%\n\
-                 Power: CPU {:.2} W | GPU {:.2} W | ANE {:.2} W | SoC {:.2} W\n\
-                 RAM: {:.2} GB / {:.2} GB ({:.1}%)\n\
-                 {}\
-                 Swap: {:.0} MB / {:.0} MB ({:.1}%)\n\
-                 Pressure: {}%\n\
-                 {}\
-                 {}\
-                 Disk I/O: R: {} | W: {}\n\
-                 Network: ↓ {} | ↑ {}\n",
-                hw_line,
-                m.cpu_temp.unwrap_or(0.0),
-                m.gpu_temp.map(|g| format!("{:.1} °C", g)).unwrap_or_else(|| "N/A".into()),
-                m.cpu_load_pct,
-                m.cpu_power_w,
-                m.gpu_power_w,
-                m.ane_power_w,
-                m.soc_power_w,
-                m.ram_used_gb(),
-                m.ram_total_gb(),
-                m.ram_pct(),
-                vm_line,
-                m.swap_used_mb(),
-                m.swap_total_mb(),
-                m.swap_pct(),
-                m.memory_pressure_pct.unwrap_or(0),
-                fans_line,
-                battery_line,
-                SystemMetrics::format_rate(m.disk_read_rate()),
-                SystemMetrics::format_rate(m.disk_write_rate()),
-                SystemMetrics::format_rate(m.net_in_rate()),
-                SystemMetrics::format_rate(m.net_out_rate()),
-            );
-
-            unsafe {
-                let pb_cls = Class::get("NSPasteboard").unwrap();
-                let pb: Id = msg_send![pb_cls, generalPasteboard];
-                let _: () = msg_send![pb, clearContents];
-                let str_obj = ns_string(&text);
-                let plain_text_type = ns_string("public.utf8-plain-text");
-                let _: () = msg_send![pb, setString:str_obj forType:plain_text_type];
+        with_autorelease_pool(|| {
+            if let Some(ref m) = self.render_state.latest_metrics {
+                let text = format_clipboard_telemetry(m, &self.config);
+                unsafe {
+                    let pb_cls = Class::get("NSPasteboard").expect("NSPasteboard");
+                    let pb: Id = msg_send![pb_cls, generalPasteboard];
+                    let _: () = msg_send![pb, clearContents];
+                    let str_obj = ns_string_auto(&text);
+                    let plain_text_type = ns_string_auto("public.utf8-plain-text");
+                    let _: () = msg_send![pb, setString:str_obj forType:plain_text_type];
+                }
             }
-        }
+        });
     }
 
     pub fn trigger_purge(&mut self) {
-        static IS_PURGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if IS_PURGING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        static IS_PURGING: AtomicBool = AtomicBool::new(false);
+        if IS_PURGING.swap(true, Ordering::SeqCst) {
             return;
         }
 
-        unsafe {
+        with_autorelease_pool(|| unsafe {
             set_item_title(self.item_purge, "⏳ Purging Inactive Memory...");
-            let _: () = msg_send![self.item_purge, setEnabled: 0isize];
-        }
+            let _: () = msg_send![self.item_purge, setEnabled: NO as BOOL];
+        });
 
         std::thread::spawn(move || {
             let freed = crate::purge::purge_memory();
+            // Run immediate telemetry refresh on the background thread so main thread never blocks
+            let mut collector = crate::metrics::Collector::new();
+            let refreshed = collector.sample(150);
+
             dispatch_to_main(move || {
                 if let Some(tray_arc) = SHARED_TRAY.get() {
-                    let mut tray = tray_arc.lock().unwrap();
-                    tray.on_purge_finished(freed);
+                    if let Ok(mut tray) = tray_arc.lock() {
+                        tray.on_purge_finished(freed, refreshed);
+                    }
                 }
-                IS_PURGING.store(false, std::sync::atomic::Ordering::SeqCst);
+                IS_PURGING.store(false, Ordering::SeqCst);
             });
         });
     }
 
-    pub fn on_purge_finished(&mut self, freed_bytes: u64) {
+    pub fn on_purge_finished(&mut self, freed_bytes: u64, refreshed: SystemMetrics) {
         let msg = if freed_bytes > (100 * 1024 * 1024) {
             format!(
                 "✓ Purged! (+{:.1} GB Free)",
@@ -732,24 +1248,22 @@ impl TrayUi {
             "✓ Purged! (Cache Cleared)".to_string()
         };
 
-        unsafe {
+        with_autorelease_pool(|| unsafe {
             set_item_title(self.item_purge, &msg);
-        }
+        });
 
-        // Trigger immediate sampling to update all metrics and title right away
-        let mut collector = crate::metrics::Collector::new();
-        let m = collector.sample(200);
-        self.update_metrics(m);
+        self.update_metrics(refreshed);
 
-        // Reset title after 3 seconds
+        // Reset menu item title after 3 seconds
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(3));
             dispatch_to_main(|| {
                 if let Some(tray_arc) = SHARED_TRAY.get() {
-                    let tray = tray_arc.lock().unwrap();
-                    unsafe {
-                        set_item_title(tray.item_purge, "🧹 Purge Inactive Memory");
-                        let _: () = msg_send![tray.item_purge, setEnabled: 1isize];
+                    if let Ok(tray) = tray_arc.lock() {
+                        unsafe {
+                            set_item_title(tray.item_purge, "🧹 Purge Inactive Memory");
+                            let _: () = msg_send![tray.item_purge, setEnabled: YES as BOOL];
+                        }
                     }
                 }
             });
@@ -759,15 +1273,34 @@ impl TrayUi {
     fn update_checkmarks(&self) {
         unsafe {
             // Style checkmarks
-            let is_compact = self.config.style == DisplayStyle::Compact;
-            let is_icons = self.config.style == DisplayStyle::WithIcons;
-            let is_minimal = self.config.style == DisplayStyle::Minimal;
-            let is_detailed = self.config.style == DisplayStyle::Detailed;
+            set_check(self.item_style_compact, self.config.style == DisplayStyle::Compact);
+            set_check(self.item_style_icons, self.config.style == DisplayStyle::WithIcons);
+            set_check(self.item_style_minimal, self.config.style == DisplayStyle::Minimal);
+            set_check(self.item_style_detailed, self.config.style == DisplayStyle::Detailed);
 
-            set_check(self.item_style_compact, is_compact);
-            set_check(self.item_style_icons, is_icons);
-            set_check(self.item_style_minimal, is_minimal);
-            set_check(self.item_style_detailed, is_detailed);
+            // Menu bar metrics checkmarks
+            let mb = self.config.menubar;
+            set_check(self.item_mb_mini_graph, mb.show_mini_graph);
+            set_check(self.item_mb_temp, mb.show_temp);
+            set_check(self.item_mb_cpu_load, mb.show_cpu_load);
+            set_check(self.item_mb_ram, mb.show_ram);
+            set_check(self.item_mb_swap, mb.show_swap);
+            set_check(self.item_mb_power, mb.show_power);
+
+            // Dropdown sections checkmarks
+            let sec = self.config.sections;
+            set_check(self.item_sec_charts, sec.show_charts);
+            set_check(self.item_sec_per_core, sec.show_per_core);
+            set_check(self.item_sec_thermals, sec.show_thermals);
+            set_check(self.item_sec_memory, sec.show_memory);
+            set_check(self.item_sec_activity, sec.show_activity);
+
+            // Temperature unit checkmarks
+            set_check(self.item_temp_celsius, self.config.temp_unit == TempUnit::Celsius);
+            set_check(
+                self.item_temp_fahrenheit,
+                self.config.temp_unit == TempUnit::Fahrenheit,
+            );
 
             // Interval checkmarks
             let inv = self.config.interval_secs;
@@ -789,66 +1322,108 @@ impl TrayUi {
     }
 }
 
+// ============================================================================
+// AppKit Menu Construction & Delegate Helpers
+// ============================================================================
+
 unsafe fn set_check(item: Id, checked: bool) {
     let state: isize = if checked { 1 } else { 0 };
-    let _: () = msg_send![item, setState: state];
+    unsafe {
+        let _: () = msg_send![item, setState: state];
+    }
 }
 
 unsafe fn set_item_title(item: Id, text: &str) {
-    let title = ns_string(text);
-    let _: () = msg_send![item, setTitle: title];
+    unsafe {
+        let title = ns_string_auto(text);
+        let _: () = msg_send![item, setTitle: title];
+    }
 }
 
 unsafe fn add_separator(menu: Id) {
-    let item_cls = Class::get("NSMenuItem").unwrap();
-    let sep: Id = msg_send![item_cls, separatorItem];
-    let _: () = msg_send![menu, addItem: sep];
+    unsafe {
+        let item_cls = Class::get("NSMenuItem").expect("NSMenuItem");
+        let sep: Id = msg_send![item_cls, separatorItem];
+        let _: () = msg_send![menu, addItem: sep];
+    }
 }
 
-unsafe fn add_section_header(menu: Id, title: &str) -> Id {
-    let item_cls = Class::get("NSMenuItem").unwrap();
-    let item: Id = msg_send![item_cls, alloc];
-    let empty_key = ns_string("");
-    let ns_t = ns_string(title);
-    let item: Id = msg_send![item, initWithTitle:ns_t action:NIL keyEquivalent:empty_key];
-    let _: () = msg_send![item, setEnabled: 0isize]; // Disabled title style
-    let _: () = msg_send![menu, addItem: item];
-    item
+unsafe fn add_card_item(menu: Id, view: Id, hidden: bool) -> Id {
+    unsafe {
+        let item_cls = Class::get("NSMenuItem").expect("NSMenuItem");
+        let item: Id = msg_send![item_cls, alloc];
+        let empty = ns_string_auto("");
+        let item: Id = msg_send![item, initWithTitle:empty action:NIL keyEquivalent:empty];
+        let item: Id = msg_send![item, autorelease];
+        let _: () = msg_send![item, setView: view];
+        let _: () = msg_send![item, setHidden: if hidden { YES } else { NO }];
+        let _: () = msg_send![menu, addItem: item];
+        item
+    }
 }
 
-unsafe fn add_info_item(menu: Id, title: &str) -> Id {
-    let item_cls = Class::get("NSMenuItem").unwrap();
-    let item: Id = msg_send![item_cls, alloc];
-    let empty_key = ns_string("");
-    let ns_t = ns_string(title);
-    let item: Id = msg_send![item, initWithTitle:ns_t action:NIL keyEquivalent:empty_key];
-    let _: () = msg_send![item, setEnabled: 0isize]; // Clean read-only format
-    let _: () = msg_send![menu, addItem: item];
-    item
+unsafe fn add_submenu(parent_menu: Id, title: &str) -> Id {
+    unsafe {
+        let item_cls = Class::get("NSMenuItem").expect("NSMenuItem");
+        let menu_cls = Class::get("NSMenu").expect("NSMenu");
+
+        let parent_item: Id = msg_send![item_cls, alloc];
+        let ns_t = ns_string_auto(title);
+        let empty = ns_string_auto("");
+        let parent_item: Id =
+            msg_send![parent_item, initWithTitle:ns_t action:NIL keyEquivalent:empty];
+        let parent_item: Id = msg_send![parent_item, autorelease];
+
+        let submenu: Id = msg_send![menu_cls, alloc];
+        let submenu: Id = msg_send![submenu, init];
+        let submenu: Id = msg_send![submenu, autorelease];
+        let _: () = msg_send![submenu, setAutoenablesItems: NO as BOOL];
+
+        let _: () = msg_send![parent_item, setSubmenu: submenu];
+        let _: () = msg_send![parent_menu, addItem: parent_item];
+        submenu
+    }
 }
 
 unsafe fn add_action_item(menu: Id, handler: Id, title: &str, tag: isize) -> Id {
-    let item_cls = Class::get("NSMenuItem").unwrap();
-    let item: Id = msg_send![item_cls, alloc];
-    let empty_key = ns_string("");
-    let ns_t = ns_string(title);
-    let item: Id = msg_send![item, initWithTitle:ns_t action:sel!(menuAction:) keyEquivalent:empty_key];
-    let _: () = msg_send![item, setTarget: handler];
-    let _: () = msg_send![item, setTag: tag];
-    let _: () = msg_send![item, setEnabled: 1isize];
-    let _: () = msg_send![menu, addItem: item];
-    item
+    unsafe {
+        let item_cls = Class::get("NSMenuItem").expect("NSMenuItem");
+        let item: Id = msg_send![item_cls, alloc];
+        let empty = ns_string_auto("");
+        let ns_t = ns_string_auto(title);
+        let item: Id = msg_send![
+            item,
+            initWithTitle: ns_t
+            action: sel!(menuAction:)
+            keyEquivalent: empty
+        ];
+        let item: Id = msg_send![item, autorelease];
+        let _: () = msg_send![item, setTarget: handler];
+        let _: () = msg_send![item, setTag: tag];
+        let _: () = msg_send![item, setEnabled: YES as BOOL];
+        let _: () = msg_send![menu, addItem: item];
+        item
+    }
 }
 
 fn register_action_handler_class() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let superclass = Class::get("NSObject").expect("NSObject class");
-        let mut decl = ClassDecl::new("MacMonActionHandler", superclass).unwrap();
+        let mut decl = ClassDecl::new("MacMonActionHandler", superclass)
+            .expect("register MacMonActionHandler");
         unsafe {
             decl.add_method(
                 sel!(menuAction:),
                 on_menu_action as extern "C" fn(&Object, Sel, Id),
+            );
+            decl.add_method(
+                sel!(menuWillOpen:),
+                on_menu_will_open as extern "C" fn(&Object, Sel, Id),
+            );
+            decl.add_method(
+                sel!(menuDidClose:),
+                on_menu_did_close as extern "C" fn(&Object, Sel, Id),
             );
         }
         decl.register();
@@ -856,31 +1431,48 @@ fn register_action_handler_class() {
 }
 
 extern "C" fn on_menu_action(_this: &Object, _cmd: Sel, sender: Id) {
-    unsafe {
+    with_autorelease_pool(|| unsafe {
         let tag: isize = msg_send![sender, tag];
         if let Some(tray_arc) = SHARED_TRAY.get() {
-            let mut tray = tray_arc.lock().unwrap();
-            match tag {
-                TAG_STYLE_COMPACT => tray.set_style(DisplayStyle::Compact),
-                TAG_STYLE_ICONS => tray.set_style(DisplayStyle::WithIcons),
-                TAG_STYLE_MINIMAL => tray.set_style(DisplayStyle::Minimal),
-                TAG_STYLE_DETAILED => tray.set_style(DisplayStyle::Detailed),
-                TAG_INTERVAL_1S => tray.set_interval(1),
-                TAG_INTERVAL_2S => tray.set_interval(2),
-                TAG_INTERVAL_3S => tray.set_interval(3),
-                TAG_INTERVAL_5S => tray.set_interval(5),
-                TAG_COPY_STATS => tray.copy_stats_to_clipboard(),
-                TAG_PURGE_MEMORY => tray.trigger_purge(),
-                TAG_LAUNCH_AT_LOGIN => tray.toggle_launch_at_login(),
-                _ => {}
+            if let Ok(mut tray) = tray_arc.lock() {
+                match tag {
+                    TAG_COPY_STATS => tray.copy_stats_to_clipboard(),
+                    TAG_PURGE_MEMORY => tray.trigger_purge(),
+                    TAG_LAUNCH_AT_LOGIN => tray.toggle_launch_at_login(),
+                    other => tray.handle_config_tag(other),
+                }
             }
         }
-    }
+    });
+}
+
+extern "C" fn on_menu_will_open(_this: &Object, _cmd: Sel, opening_menu: Id) {
+    with_autorelease_pool(|| {
+        if let Some(tray_arc) = SHARED_TRAY.get() {
+            if let Ok(mut tray) = tray_arc.lock() {
+                if opening_menu == tray.menu {
+                    tray.handle_menu_will_open();
+                }
+            }
+        }
+    });
+}
+
+extern "C" fn on_menu_did_close(_this: &Object, _cmd: Sel, closing_menu: Id) {
+    with_autorelease_pool(|| {
+        if let Some(tray_arc) = SHARED_TRAY.get() {
+            if let Ok(mut tray) = tray_arc.lock() {
+                if closing_menu == tray.menu {
+                    tray.handle_menu_did_close();
+                }
+            }
+        }
+    });
 }
 
 /// Ensures that the macOS application icon is cleanly recognized and registered with NSApplication.
 pub fn setup_app_icon() -> bool {
-    unsafe {
+    with_autorelease_pool(|| unsafe {
         let app_cls = match Class::get("NSApplication") {
             Some(cls) => cls,
             None => return false,
@@ -892,18 +1484,21 @@ pub fn setup_app_icon() -> bool {
             None => return false,
         };
 
-        let icon_name = ns_string("AppIcon");
+        let icon_name = ns_string_auto("AppIcon");
         let mut icon: Id = msg_send![image_cls, imageNamed: icon_name];
 
         if icon == NIL {
             // Try loading from main bundle resources
             if let Some(bundle_cls) = Class::get("NSBundle") {
                 let bundle: Id = msg_send![bundle_cls, mainBundle];
-                let ext = ns_string("icns");
+                let ext = ns_string_auto("icns");
                 let path: Id = msg_send![bundle, pathForResource: icon_name ofType: ext];
                 if path != NIL {
                     let alloc_img: Id = msg_send![image_cls, alloc];
-                    icon = msg_send![alloc_img, initWithContentsOfFile: path];
+                    let loaded: Id = msg_send![alloc_img, initWithContentsOfFile: path];
+                    if loaded != NIL {
+                        icon = msg_send![loaded, autorelease];
+                    }
                 }
             }
         }
@@ -917,9 +1512,12 @@ pub fn setup_app_icon() -> bool {
                 .and_then(|p| p.to_str().map(|s| s.to_string()));
 
             if let Some(path_str) = in_bundle {
-                let ns_path = ns_string(&path_str);
+                let ns_path = ns_string_auto(&path_str);
                 let alloc_img: Id = msg_send![image_cls, alloc];
-                icon = msg_send![alloc_img, initWithContentsOfFile: ns_path];
+                let loaded: Id = msg_send![alloc_img, initWithContentsOfFile: ns_path];
+                if loaded != NIL {
+                    icon = msg_send![loaded, autorelease];
+                }
             }
         }
 
@@ -927,10 +1525,11 @@ pub fn setup_app_icon() -> bool {
             // Fallback for dev / cargo run from workspace
             for candidate in ["resources/AppIcon.icns", "AppIcon.icns"] {
                 if std::path::Path::new(candidate).exists() {
-                    let path_str = ns_string(candidate);
+                    let path_str = ns_string_auto(candidate);
                     let alloc_img: Id = msg_send![image_cls, alloc];
-                    icon = msg_send![alloc_img, initWithContentsOfFile: path_str];
-                    if icon != NIL {
+                    let loaded: Id = msg_send![alloc_img, initWithContentsOfFile: path_str];
+                    if loaded != NIL {
+                        icon = msg_send![loaded, autorelease];
                         break;
                     }
                 }
@@ -943,12 +1542,144 @@ pub fn setup_app_icon() -> bool {
         } else {
             false
         }
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::{CoreInfo, SensorCategory, ThermalSensor, VmDetails};
+    use std::collections::HashSet;
+
+    fn sample_rich_metrics() -> SystemMetrics {
+        SystemMetrics {
+            chip_name: Some("Apple M4".into()),
+            mac_model: Some("Mac16,12".into()),
+            uptime_secs: Some(2 * 86_400 + 4 * 3_600 + 15 * 60),
+            cpu_temp: Some(46.5),
+            cpu_temp_max: Some(54.0),
+            gpu_temp: Some(41.2),
+            p_cluster_temp: Some(50.5),
+            e_cluster_temp: Some(42.5),
+            soc_temp: Some(39.0),
+            battery_temp: Some(30.5),
+            nand_temp: Some(35.0),
+            thermal_sensors: vec![
+                ThermalSensor {
+                    name: "CPU P-Cluster".into(),
+                    raw_key: "Tp05".into(),
+                    category: SensorCategory::CpuPCluster,
+                    temp_c: 50.5,
+                },
+                ThermalSensor {
+                    name: "CPU E-Cluster".into(),
+                    raw_key: "Te05".into(),
+                    category: SensorCategory::CpuECluster,
+                    temp_c: 42.5,
+                },
+                ThermalSensor {
+                    name: "GPU".into(),
+                    raw_key: "Tg05".into(),
+                    category: SensorCategory::Gpu,
+                    temp_c: 41.2,
+                },
+                ThermalSensor {
+                    name: "Battery".into(),
+                    raw_key: "TB0T".into(),
+                    category: SensorCategory::Battery,
+                    temp_c: 30.5,
+                },
+            ],
+            cpu_load_pct: 32.5,
+            tiers: vec![
+                TierInfo {
+                    label: "E".into(),
+                    freq_mhz: 2400,
+                    load_pct: 22.0,
+                    cores: vec![
+                        CoreInfo {
+                            label: "E0".into(),
+                            die_id: 0,
+                            core_id: 0,
+                            tier: "E".into(),
+                            freq_mhz: 2400,
+                            load_pct: 25.0,
+                            scaled_pct: 20.0,
+                        },
+                        CoreInfo {
+                            label: "E1".into(),
+                            die_id: 0,
+                            core_id: 1,
+                            tier: "E".into(),
+                            freq_mhz: 2100,
+                            load_pct: 19.0,
+                            scaled_pct: 15.0,
+                        },
+                    ],
+                },
+                TierInfo {
+                    label: "P".into(),
+                    freq_mhz: 4050,
+                    load_pct: 48.0,
+                    cores: vec![
+                        CoreInfo {
+                            label: "P0".into(),
+                            die_id: 0,
+                            core_id: 0,
+                            tier: "P".into(),
+                            freq_mhz: 4050,
+                            load_pct: 55.0,
+                            scaled_pct: 48.0,
+                        },
+                        CoreInfo {
+                            label: "P1".into(),
+                            die_id: 0,
+                            core_id: 1,
+                            tier: "P".into(),
+                            freq_mhz: 3800,
+                            load_pct: 41.0,
+                            scaled_pct: 35.0,
+                        },
+                    ],
+                },
+            ],
+            gpu_load_pct: 18.5,
+            gpu_freq_mhz: 1120,
+            gpu_scaled_pct: 14.0,
+            cpu_power_w: 3.6,
+            gpu_power_w: 1.4,
+            ane_power_w: 0.2,
+            ram_power_w: 1.1,
+            soc_power_w: 6.5,
+            sys_power_w: 11.0,
+            dc_in_power_w: Some(28.0),
+            fans: vec![],
+            battery_percent: Some(88),
+            battery_charging: Some(true),
+            battery_plugged: Some(true),
+            ram_used_bytes: 9 * 1024 * 1024 * 1024,
+            ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            swap_used_bytes: 128 * 1024 * 1024,
+            swap_total_bytes: 2 * 1024 * 1024 * 1024,
+            memory_pressure_pct: Some(24),
+            vm_details: Some(VmDetails {
+                wired_bytes: 3 * 1024 * 1024 * 1024,
+                active_bytes: 5 * 1024 * 1024 * 1024,
+                compressed_bytes: 1 * 1024 * 1024 * 1024,
+                free_bytes: 7 * 1024 * 1024 * 1024,
+                inactive_bytes: 512 * 1024 * 1024,
+                purgeable_bytes: 256 * 1024 * 1024,
+            }),
+            disk_read_bytes_per_sec: Some(12 * 1024 * 1024),
+            disk_write_bytes_per_sec: Some(4 * 1024 * 1024),
+            net_in_bytes_per_sec: Some(2 * 1024 * 1024),
+            net_out_bytes_per_sec: Some(512 * 1024),
+            gpu_mem_in_use_bytes: Some(1024 * 1024 * 1024),
+            gpu_mem_alloc_bytes: Some(2 * 1024 * 1024 * 1024),
+        }
+    }
+
+    // ---- Preserved v0.1.0 Unit Tests ----
 
     #[test]
     fn test_setup_app_icon() {
@@ -1076,5 +1807,202 @@ mod tests {
 
         let batt = format_battery(&empty);
         assert_eq!(batt, "  Power Source:    AC Power (Desktop)");
+    }
+
+    // ---- New v2.0.0 Unit Tests ----
+
+    #[test]
+    fn test_v2_action_tags_all_unique() {
+        let tags = [
+            TAG_STYLE_COMPACT,
+            TAG_STYLE_ICONS,
+            TAG_STYLE_MINIMAL,
+            TAG_STYLE_DETAILED,
+            TAG_INTERVAL_1S,
+            TAG_INTERVAL_2S,
+            TAG_INTERVAL_3S,
+            TAG_INTERVAL_5S,
+            TAG_COPY_STATS,
+            TAG_PURGE_MEMORY,
+            TAG_LAUNCH_AT_LOGIN,
+            TAG_MB_MINI_GRAPH,
+            TAG_MB_TEMP,
+            TAG_MB_CPU_LOAD,
+            TAG_MB_RAM,
+            TAG_MB_SWAP,
+            TAG_MB_POWER,
+            TAG_SEC_CHARTS,
+            TAG_SEC_PER_CORE,
+            TAG_SEC_THERMALS,
+            TAG_SEC_MEMORY,
+            TAG_SEC_ACTIVITY,
+            TAG_TEMP_CELSIUS,
+            TAG_TEMP_FAHRENHEIT,
+        ];
+        let set: HashSet<isize> = tags.iter().copied().collect();
+        assert_eq!(set.len(), tags.len(), "All menu action tags must be unique");
+    }
+
+    #[test]
+    fn test_apply_config_action_toggles() {
+        let mut cfg = AppConfig::default();
+
+        assert!(apply_config_action(&mut cfg, TAG_STYLE_DETAILED));
+        assert_eq!(cfg.style, DisplayStyle::Detailed);
+
+        assert!(apply_config_action(&mut cfg, TAG_INTERVAL_5S));
+        assert_eq!(cfg.interval_secs, 5);
+
+        assert!(apply_config_action(&mut cfg, TAG_TEMP_FAHRENHEIT));
+        assert_eq!(cfg.temp_unit, TempUnit::Fahrenheit);
+        assert!(apply_config_action(&mut cfg, TAG_TEMP_CELSIUS));
+        assert_eq!(cfg.temp_unit, TempUnit::Celsius);
+
+        // Menu bar toggles
+        assert!(cfg.menubar.show_mini_graph);
+        assert!(apply_config_action(&mut cfg, TAG_MB_MINI_GRAPH));
+        assert!(!cfg.menubar.show_mini_graph);
+
+        assert!(!cfg.menubar.show_power);
+        assert!(apply_config_action(&mut cfg, TAG_MB_POWER));
+        assert!(cfg.menubar.show_power);
+
+        assert!(apply_config_action(&mut cfg, TAG_MB_TEMP));
+        assert!(!cfg.menubar.show_temp);
+        assert!(apply_config_action(&mut cfg, TAG_MB_CPU_LOAD));
+        assert!(!cfg.menubar.show_cpu_load);
+        assert!(apply_config_action(&mut cfg, TAG_MB_RAM));
+        assert!(!cfg.menubar.show_ram);
+        assert!(apply_config_action(&mut cfg, TAG_MB_SWAP));
+        assert!(!cfg.menubar.show_swap);
+
+        // Dropdown section toggles
+        assert!(apply_config_action(&mut cfg, TAG_SEC_CHARTS));
+        assert!(!cfg.sections.show_charts);
+        assert!(apply_config_action(&mut cfg, TAG_SEC_PER_CORE));
+        assert!(!cfg.sections.show_per_core);
+        assert!(apply_config_action(&mut cfg, TAG_SEC_THERMALS));
+        assert!(!cfg.sections.show_thermals);
+        assert!(apply_config_action(&mut cfg, TAG_SEC_MEMORY));
+        assert!(!cfg.sections.show_memory);
+        assert!(apply_config_action(&mut cfg, TAG_SEC_ACTIVITY));
+        assert!(!cfg.sections.show_activity);
+
+        // Unknown tag ignored
+        assert!(!apply_config_action(&mut cfg, 9999));
+    }
+
+    #[test]
+    fn test_dashboard_snapshot_adapter_mapping() {
+        let m = sample_rich_metrics();
+        let mut hist = MetricsHistory::new();
+        hist.push(&m);
+        hist.push(&m);
+
+        let mut cfg = AppConfig::default();
+        cfg.temp_unit = TempUnit::Fahrenheit;
+        cfg.sections.show_per_core = false;
+
+        let snap = build_dashboard_snapshot(&m, &hist, &cfg);
+        assert_eq!(snap.app_version, "2.0.0");
+        assert_eq!(snap.chip_name, "Apple M4");
+        assert_eq!(snap.mac_model.as_deref(), Some("Mac16,12"));
+        assert_eq!(snap.uptime_secs, m.uptime_secs);
+        assert_eq!(snap.cores.len(), 4);
+        assert_eq!(snap.cores[0].label, "E0");
+        assert_eq!(snap.cores[2].label, "P0");
+        assert_eq!(snap.gpu_freq_mhz, 1120);
+        assert!((snap.gpu_load_pct - 18.5).abs() < 0.01);
+        assert_eq!(snap.sensors.len(), 4);
+        assert_eq!(snap.cpu_temp_c, Some(46.5));
+        assert_eq!(snap.cpu_temp_peak_c, Some(54.0));
+        assert_eq!(snap.temp_scale, TempScale::Fahrenheit);
+        assert!(!snap.visibility.show_per_core);
+        assert!(snap.visibility.show_charts);
+        assert_eq!(snap.history.cpu_load.len(), 2);
+        assert_eq!(snap.history.cpu_temp_c.len(), 2);
+        assert_eq!(snap.memory.pressure_pct, Some(24));
+        assert!((snap.memory.wired_gb - 3.0).abs() < 0.01);
+        assert!((snap.memory.gpu_vram_in_use_gb.unwrap() - 1.0).abs() < 0.01);
+        assert!((snap.memory.gpu_vram_alloc_gb.unwrap() - 2.0).abs() < 0.01);
+        assert_eq!(snap.activity.battery_percent, Some(88));
+        assert!(snap.activity.battery_charging);
+    }
+
+    #[test]
+    fn test_lazy_rendering_skips_dropdown_redraws_when_closed() {
+        let cfg = AppConfig::default();
+        let mut state = LazyRenderState::new(&cfg);
+        assert!(!state.is_menu_open());
+        assert_eq!(state.dropdown_redraws(), 0);
+
+        // 40 telemetry ticks while menu is CLOSED -> ZERO dropdown snapshot rebuilds or redraws!
+        for i in 0..40u32 {
+            let mut m = sample_rich_metrics();
+            m.cpu_load_pct = 10.0 + i as f32;
+            let did_redraw = state.on_metrics_tick(m, &cfg);
+            assert!(
+                !did_redraw,
+                "tick {} should NOT trigger dropdown redraw while menu is closed",
+                i
+            );
+        }
+
+        assert_eq!(state.history.len(), 40);
+        assert_eq!(state.dropdown_redraws(), 0);
+        // Snapshot still holds default empty history because we never rebuilt it while closed
+        assert!(state.shared_snapshot.lock().unwrap().history.cpu_load.is_empty());
+
+        // Menu opens -> immediately pushes fresh snapshot with all 40 samples!
+        assert!(state.on_menu_will_open(&cfg));
+        assert!(state.is_menu_open());
+        assert_eq!(state.dropdown_redraws(), 1);
+        {
+            let snap = state.shared_snapshot.lock().unwrap();
+            assert_eq!(snap.history.cpu_load.len(), 40);
+            assert!((snap.cpu_load_pct - 49.0).abs() < 0.01);
+        }
+
+        // Tick while menu is OPEN -> animates live!
+        let mut live = sample_rich_metrics();
+        live.cpu_load_pct = 72.0;
+        assert!(state.on_metrics_tick(live, &cfg));
+        assert_eq!(state.dropdown_redraws(), 2);
+        assert_eq!(state.shared_snapshot.lock().unwrap().history.cpu_load.len(), 41);
+
+        // Menu closes -> subsequent ticks again cause ZERO dropdown redraws!
+        state.on_menu_did_close();
+        assert!(!state.is_menu_open());
+        for _ in 0..10 {
+            assert!(!state.on_metrics_tick(sample_rich_metrics(), &cfg));
+        }
+        assert_eq!(state.dropdown_redraws(), 2);
+        assert_eq!(state.history.len(), 51);
+    }
+
+    #[test]
+    fn test_clipboard_telemetry_formatting_celsius_and_fahrenheit() {
+        let m = sample_rich_metrics();
+
+        let cfg_c = AppConfig::default();
+        let text_c = format_clipboard_telemetry(&m, &cfg_c);
+        assert!(text_c.contains("--- MacMon v2.0.0 Telemetry ---"));
+        assert!(text_c.contains("Hardware: Apple M4"));
+        assert!(text_c.contains("Uptime: 2d 4h 15m"));
+        assert!(text_c.contains("CPU Temp: 46.5 °C (Peak 54.0 °C)"));
+        assert!(text_c.contains("CPU P-Cluster: 50.5 °C"));
+        assert!(text_c.contains("E0: 25% @ 2.40 GHz"));
+        assert!(text_c.contains("P0: 55% @ 4.05 GHz"));
+        assert!(text_c.contains("GPU: 18.5% @ 1.12 GHz | VRAM: 1.00 GB in use / 2.00 GB alloc"));
+        assert!(text_c.contains("RAM: 9.00 GB / 16.00 GB"));
+        assert!(text_c.contains("Mach VM: Wired 3.00 GB"));
+
+        let mut cfg_f = AppConfig::default();
+        cfg_f.temp_unit = TempUnit::Fahrenheit;
+        let text_f = format_clipboard_telemetry(&m, &cfg_f);
+        assert!(text_f.contains("°F"));
+        assert!(text_f.contains("115.7 °F")); // 46.5 * 9/5 + 32 = 115.7
+        assert!(text_f.contains("129.2 °F")); // 54.0 * 9/5 + 32 = 129.2
+        assert!(!text_f.contains("°C"));
     }
 }

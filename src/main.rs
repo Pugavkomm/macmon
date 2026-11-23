@@ -11,29 +11,36 @@ mod purge;
 mod tray;
 
 use config::AppConfig;
-use metrics::Collector;
+use graphics::{with_autorelease_pool, DashboardSnapshot};
+use history::MetricsHistory;
+use metrics::{Collector, SystemMetrics};
 use objc::runtime::Class;
 use std::env;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tray::{dispatch_to_main, Id, TrayUi, SHARED_INTERVAL_SECS, SHARED_TRAY};
+use tray::{
+    build_dashboard_snapshot, dispatch_to_main, Id, TrayUi, SHARED_INTERVAL_SECS, SHARED_TRAY,
+};
 
 fn print_help() {
     println!(
-        "MacMon - Minimalist & Efficient macOS Menu Bar Monitor\n\n\
+        "MacMon v{} - Native Graphical & Efficient macOS Menu Bar Monitor\n\n\
          USAGE:\n    \
              macmon [OPTIONS]\n\n\
          OPTIONS:\n    \
-             -h, --help       Print this help message\n    \
-             -v, --version    Print version information\n    \
-             --once           Print current system metrics once to stdout and exit\n    \
-             --purge          Purge inactive memory and disk cache, then exit\n\n\
+             -h, --help                 Print this help message\n    \
+             -v, --version              Print version information\n    \
+             --once                     Print current system metrics once to stdout and exit\n    \
+             --purge                    Purge inactive memory and disk cache, then exit\n    \
+             --render-preview <DIR>     Render Dark & Light Mode dashboard PNG previews into <DIR>\n\n\
          MENU BAR USAGE:\n    \
-             Runs in the macOS menu bar (status item).\n    \
-             Click the menu bar item to view detailed telemetry, change display style,\n    \
-             or change the update interval.\n"
+             Runs natively in the macOS menu bar with a Retina mini-graph widget\n    \
+             and live CoreGraphics charts, per-core bars, expanded thermals, and\n    \
+             customizable display settings.\n",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -42,9 +49,12 @@ fn print_once() {
     let mut collector = Collector::new();
     let m = collector.sample(500);
 
-    println!("\n=== MacMon System Telemetry ===");
+    println!(
+        "\n=== MacMon v{} System Telemetry ===",
+        env!("CARGO_PKG_VERSION")
+    );
 
-    // Hardware / Model Header
+    // Hardware / Model & Uptime Header
     let hw_line = match (&m.chip_name, &m.mac_model) {
         (Some(c), Some(model)) => format!("Hardware:        {} ({})", c, model),
         (Some(c), None) => format!("Hardware:        {}", c),
@@ -52,38 +62,85 @@ fn print_once() {
         (None, None) => "Hardware:        Apple Silicon".to_string(),
     };
     println!("{}", hw_line);
+    if let Some(up) = m.uptime_secs {
+        println!("Uptime:          {}", SystemMetrics::format_uptime(up));
+    }
 
     // Thermals
     println!("\n[THERMALS]");
-    match (m.cpu_temp, m.gpu_temp) {
-        (Some(c), Some(g)) => {
-            println!("CPU Temperature: {:.1} °C", c);
-            println!("GPU Temperature: {:.1} °C", g);
+    match (m.cpu_temp, m.cpu_temp_max) {
+        (Some(c), Some(pk)) if (pk - c).abs() >= 0.5 => {
+            println!("CPU Temperature: {:.1} °C (Peak {:.1} °C)", c, pk);
         }
-        (Some(c), None) => {
+        (Some(c), _) => {
             println!("CPU Temperature: {:.1} °C", c);
-            println!("GPU Temperature: N/A");
         }
         _ => {
             println!("CPU Temperature: N/A");
-            println!("GPU Temperature: N/A");
+        }
+    }
+    match m.gpu_temp {
+        Some(g) => println!("GPU Temperature: {:.1} °C", g),
+        None => println!("GPU Temperature: N/A"),
+    }
+    if !m.thermal_sensors.is_empty() {
+        println!("Detailed Sensors:");
+        for s in &m.thermal_sensors {
+            println!("  └─ {:<15} {:>5.1} °C  ({})", format!("{}:", s.name), s.temp_c, s.raw_key);
         }
     }
 
-    // Processor
-    println!("\n[PROCESSOR]");
+    // Processor & GPU
+    println!("\n[PROCESSOR & GPU]");
     println!("Total CPU Load:  {:.1}%", m.cpu_load_pct);
     if m.tiers.is_empty() {
         println!("  └─ Cores:       Active");
     } else {
         for tier in &m.tiers {
             println!(
-                "  └─ {:<10}  {:.1}% @ {:.2} GHz",
+                "  └─ {:<10}  {:.1}% @ {:.2} GHz ({} cores)",
                 format!("{}-Cores:", tier.label),
                 tier.load_pct,
-                tier.freq_mhz as f64 / 1000.0
+                tier.freq_mhz as f64 / 1000.0,
+                tier.cores.len()
+            );
+            for chunk in tier.cores.chunks(3) {
+                let row: Vec<String> = chunk
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{:<3} {:>4.1}% @ {:.2} GHz",
+                            format!("{}:", c.label),
+                            c.load_pct,
+                            c.freq_mhz as f64 / 1000.0
+                        )
+                    })
+                    .collect();
+                println!("       {}", row.join("   |   "));
+            }
+        }
+    }
+    if m.gpu_freq_mhz > 0 {
+        println!(
+            "GPU Utilization: {:.1}% @ {:.2} GHz",
+            m.gpu_load_pct,
+            m.gpu_freq_mhz as f64 / 1000.0
+        );
+    } else {
+        println!("GPU Utilization: {:.1}%", m.gpu_load_pct);
+    }
+    match (m.gpu_mem_in_use_bytes, m.gpu_mem_alloc_bytes) {
+        (Some(used), Some(alloc)) => {
+            println!(
+                "GPU VRAM:        {} in use / {} allocated",
+                SystemMetrics::format_bytes(used),
+                SystemMetrics::format_bytes(alloc)
             );
         }
+        (Some(used), None) => {
+            println!("GPU VRAM:        {} in use", SystemMetrics::format_bytes(used));
+        }
+        _ => {}
     }
 
     // Power Rails
@@ -135,7 +192,7 @@ fn print_once() {
     // Hardware & Activity
     println!("\n[HARDWARE & ACTIVITY]");
     if m.fans.is_empty() {
-        println!("Fans:            Fanless / Inactive (0 RPM)");
+        println!("Fans:            Fanless / Silent (0 RPM)");
     } else {
         let fan_strs: Vec<String> = m
             .fans
@@ -172,25 +229,142 @@ fn print_once() {
 
     let net_in_str = m
         .net_in_bytes_per_sec
-        .map(metrics::SystemMetrics::format_rate)
+        .map(SystemMetrics::format_rate)
         .unwrap_or_else(|| "0 B/s".into());
     let net_out_str = m
         .net_out_bytes_per_sec
-        .map(metrics::SystemMetrics::format_rate)
+        .map(SystemMetrics::format_rate)
         .unwrap_or_else(|| "0 B/s".into());
     println!("Network:         ↓ {} | ↑ {}", net_in_str, net_out_str);
 
     let disk_r_str = m
         .disk_read_bytes_per_sec
-        .map(metrics::SystemMetrics::format_rate)
+        .map(SystemMetrics::format_rate)
         .unwrap_or_else(|| "0 B/s".into());
     let disk_w_str = m
         .disk_write_bytes_per_sec
-        .map(metrics::SystemMetrics::format_rate)
+        .map(SystemMetrics::format_rate)
         .unwrap_or_else(|| "0 B/s".into());
     println!("Disk I/O:        R: {} | W: {}", disk_r_str, disk_w_str);
 
-    println!("===============================\n");
+    println!("======================================\n");
+}
+
+/// Seeds a smooth 60-sample `MetricsHistory` converging into a live `SystemMetrics` reading
+/// so `--render-preview` shows rich historical curves anchored to current hardware readings.
+fn seed_history_from_live(live: &SystemMetrics) -> MetricsHistory {
+    let mut history = MetricsHistory::new();
+    let n = history::HISTORY_CAPACITY;
+    let base_cpu = live.cpu_load_pct;
+    let base_p = live.p_core_load_pct();
+    let base_e = live.e_core_load_pct();
+    let base_gpu = live.gpu_load_pct;
+    let base_ct = live.cpu_temp.unwrap_or(45.0);
+    let base_gt = live.gpu_temp.unwrap_or(40.0);
+    let base_ram = live.ram_pct() as f32;
+    let base_pres = live.memory_pressure_pct.unwrap_or(20) as f32;
+    let base_soc = live.soc_power_w.max(2.0);
+    let base_dr = (live.disk_read_rate() as f32).max(256_000.0);
+    let base_dw = (live.disk_write_rate() as f32).max(128_000.0);
+    let base_ni = (live.net_in_rate() as f32).max(64_000.0);
+    let base_no = (live.net_out_rate() as f32).max(16_000.0);
+
+    for i in 0..(n - 1) {
+        let t = i as f32 / (n as f32 - 1.0);
+        let wave = (t * 10.5).sin();
+        let ripple = (t * 19.0 + 0.7).cos();
+        // Taper synthetic variance smoothly to 0 as we approach the real live sample
+        let fade = 1.0 - t * 0.65;
+
+        history
+            .cpu_load
+            .push((base_cpu + (wave * 7.5 + ripple * 3.5) * fade).clamp(1.0, 100.0));
+        history
+            .p_core_load
+            .push((base_p + (wave * 10.0 + ripple * 4.5) * fade).clamp(0.0, 100.0));
+        history
+            .e_core_load
+            .push((base_e + ((t * 8.0 + 1.1).sin() * 6.5 + ripple * 3.0) * fade).clamp(0.0, 100.0));
+        history
+            .gpu_load
+            .push((base_gpu + ((t * 11.5 + 1.8).sin() * 6.0) * fade).clamp(0.0, 100.0));
+        history
+            .cpu_temp
+            .push((base_ct + (wave * 2.4 + ripple * 1.1) * fade).clamp(25.0, 105.0));
+        history
+            .gpu_temp
+            .push((base_gt + ((t * 6.0 + 0.5).cos() * 1.8) * fade).clamp(25.0, 100.0));
+        history
+            .ram_pct
+            .push((base_ram - (1.0 - t) * 2.2 + wave * 0.8 * fade).clamp(5.0, 99.0));
+        history
+            .memory_pressure
+            .push((base_pres + ripple * 2.0 * fade).clamp(0.0, 100.0));
+        history
+            .soc_power_w
+            .push((base_soc + (wave * 1.4 + ripple * 0.7) * fade).max(0.5));
+        history
+            .disk_read_bps
+            .push((base_dr * (0.35 + (t * 13.0).sin().abs() * 1.2)).max(0.0));
+        history
+            .disk_write_bps
+            .push((base_dw * (0.30 + (t * 11.0 + 0.9).cos().abs() * 1.1)).max(0.0));
+        history
+            .net_in_bps
+            .push((base_ni * (0.35 + (t * 14.0).sin().abs() * 1.3)).max(0.0));
+        history
+            .net_out_bps
+            .push((base_no * (0.25 + (t * 16.0 + 0.4).cos().abs() * 1.0)).max(0.0));
+    }
+
+    // Final point is the exact live reading
+    history.push(live);
+    history
+}
+
+fn run_render_preview(out_dir: &Path) -> Result<(), String> {
+    with_autorelease_pool(|| unsafe {
+        if let Some(app_cls) = Class::get("NSApplication") {
+            let app: Id = msg_send![app_cls, sharedApplication];
+            // NSApplicationActivationPolicyProhibited (2) so headless CLI never flashes Dock icon
+            let _: () = msg_send![app, setActivationPolicy: 2isize];
+        }
+    });
+
+    let mut collector = Collector::new();
+    let live = collector.sample(250);
+    let cfg = AppConfig::default();
+
+    let snapshot = if !live.all_cores().is_empty() && live.cpu_temp.is_some() {
+        let hist = seed_history_from_live(&live);
+        build_dashboard_snapshot(&live, &hist, &cfg)
+    } else {
+        // Fallback when IOReport/SMC is unavailable (e.g. sandboxed CI):
+        // use realistic Apple M4 reference snapshot enriched with real host identity where available.
+        let mut snap = DashboardSnapshot::sample_apple_m4();
+        snap.app_version = env!("CARGO_PKG_VERSION").to_string();
+        if let Some(chip) = live.chip_name {
+            snap.chip_name = chip;
+        }
+        if let Some(model) = live.mac_model {
+            snap.mac_model = Some(model);
+        }
+        if let Some(up) = live.uptime_secs {
+            snap.uptime_secs = Some(up);
+        }
+        snap
+    };
+
+    let dark_path = out_dir.join("preview_dark.png");
+    let light_path = out_dir.join("preview_light.png");
+
+    graphics::render_dashboard_preview_png(&snapshot, true, &dark_path)?;
+    graphics::render_dashboard_preview_png(&snapshot, false, &light_path)?;
+
+    println!("Rendered MacMon v{} previews:", env!("CARGO_PKG_VERSION"));
+    println!("  Dark:  {}", dark_path.display());
+    println!("  Light: {}", light_path.display());
+    Ok(())
 }
 
 fn main() {
@@ -222,6 +396,32 @@ fn main() {
                 );
                 return;
             }
+            "--render-preview" => {
+                let dir = match args.get(2) {
+                    Some(d) => PathBuf::from(d),
+                    None => {
+                        eprintln!("Usage: macmon --render-preview <DIR>");
+                        std::process::exit(1);
+                    }
+                };
+                if let Err(e) = run_render_preview(&dir) {
+                    eprintln!("Error rendering previews: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            arg if arg.starts_with("--render-preview=") => {
+                let dir = PathBuf::from(&arg["--render-preview=".len()..]);
+                if dir.as_os_str().is_empty() {
+                    eprintln!("Usage: macmon --render-preview <DIR>");
+                    std::process::exit(1);
+                }
+                if let Err(e) = run_render_preview(&dir) {
+                    eprintln!("Error rendering previews: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             other => {
                 eprintln!("Unknown argument: {other}\nRun 'macmon --help' for usage.");
                 std::process::exit(1);
@@ -230,7 +430,7 @@ fn main() {
     }
 
     unsafe {
-        // Create top-level Cocoa autorelease pool
+        // Top-level Cocoa autorelease pool for application lifecycle
         let pool_cls = Class::get("NSAutoreleasePool").expect("NSAutoreleasePool class");
         let pool: Id = msg_send![pool_cls, alloc];
         let pool: Id = msg_send![pool, init];
@@ -247,34 +447,37 @@ fn main() {
         let tray_ui = Arc::new(Mutex::new(TrayUi::new(config)));
         let _ = SHARED_TRAY.set(Arc::clone(&tray_ui));
 
-        // Spawn background collector thread
+        // Spawn single-wakeup background collector thread
         thread::spawn(move || {
             let mut collector = Collector::new();
 
+            // Quick initial sample so startup metrics appear immediately without waiting a full interval
+            let initial = collector.sample(250);
+            dispatch_to_main(move || {
+                if let Some(tray_arc) = SHARED_TRAY.get() {
+                    if let Ok(mut tray) = tray_arc.lock() {
+                        tray.update_metrics(initial);
+                    }
+                }
+            });
+
+            // Single-wakeup steady-state loop using `sample_now()` over the full `interval_secs`
             loop {
-                let interval_secs = SHARED_INTERVAL_SECS.load(Ordering::SeqCst);
-                let sample_window_ms = match interval_secs {
-                    1 => 250,
-                    2 => 400,
-                    _ => 500,
-                };
+                let interval_secs = SHARED_INTERVAL_SECS.load(Ordering::SeqCst).max(1);
+                thread::sleep(Duration::from_secs(interval_secs));
 
-                let metrics = collector.sample(sample_window_ms);
-
-                // Dispatch UI update to main Cocoa thread
+                let metrics = collector.sample_now();
                 dispatch_to_main(move || {
                     if let Some(tray_arc) = SHARED_TRAY.get() {
-                        let mut tray = tray_arc.lock().unwrap();
-                        tray.update_metrics(metrics);
+                        if let Ok(mut tray) = tray_arc.lock() {
+                            tray.update_metrics(metrics);
+                        }
                     }
                 });
-
-                let total_sleep_ms = (interval_secs * 1000).saturating_sub(sample_window_ms as u64);
-                thread::sleep(Duration::from_millis(total_sleep_ms));
             }
         });
 
-        println!("MacMon running in macOS menu bar.");
+        println!("MacMon v{} running in macOS menu bar.", env!("CARGO_PKG_VERSION"));
 
         // Start AppKit RunLoop
         let _: () = msg_send![app, run];
