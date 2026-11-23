@@ -32,23 +32,23 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "macmon"
-version = "0.1.0"
-dependencies = [
- "libc",
- "macmon 0.12.0",
- "objc",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "macmon"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9c6073f43bbbe0590916d0281419fb9eda7b6a43b49c20540e99dc968756a9a"
 dependencies = [
  "core-foundation",
  "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "macmon"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "macmon 0.12.0",
+ "objc",
  "serde",
  "serde_json",
 ]

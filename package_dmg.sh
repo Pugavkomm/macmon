@@ -4,6 +4,13 @@ set -euo pipefail
 # Directory of this script
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Read version from Cargo.toml
+APP_VERSION=""
+if [ -f "$DIR/Cargo.toml" ]; then
+    APP_VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "$DIR/Cargo.toml")"
+fi
+APP_VERSION="${APP_VERSION:-2.0.0}"
+
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     echo "Usage: $0 [APP_BUNDLE_PATH] [OUTPUT_DMG_PATH] [VOLUME_NAME]"
     echo ""
@@ -12,14 +19,14 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     echo ""
     echo "Arguments:"
     echo "  APP_BUNDLE_PATH   Path to .app bundle (default: MacMon.app)"
-    echo "  OUTPUT_DMG_PATH   Path for generated .dmg (default: MacMon.dmg)"
-    echo "  VOLUME_NAME       Mounted volume name (default: MacMon)"
+    echo "  OUTPUT_DMG_PATH   Path for generated .dmg (default: MacMon-${APP_VERSION}.dmg)"
+    echo "  VOLUME_NAME       Mounted volume name (default: MacMon ${APP_VERSION})"
     exit 0
 fi
 
 APP_INPUT="${1:-$DIR/MacMon.app}"
-DMG_OUTPUT="${2:-$DIR/MacMon.dmg}"
-VOL_NAME="${3:-MacMon}"
+DMG_OUTPUT="${2:-$DIR/MacMon-${APP_VERSION}.dmg}"
+VOL_NAME="${3:-MacMon ${APP_VERSION}}"
 
 # Resolve app path
 if [[ "$APP_INPUT" != /* ]]; then
