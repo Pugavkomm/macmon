@@ -2,12 +2,20 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_interval_secs() -> u64 {
+    2
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayStyle {
     Compact,   // "42°C  12%  8.2G"
     WithIcons, // "🌡 42°C  ⚡ 12%  🧠 8.2G"
     Minimal,   // "42° 12% 8G"
-    Detailed,  // "CPU 42°C 12% | RAM 8.2G"
+    Detailed,  // "CPU: 42°C 12% | RAM: 8.2G"
 }
 
 impl Default for DisplayStyle {
@@ -16,10 +24,104 @@ impl Default for DisplayStyle {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TempUnit {
+    Celsius,
+    Fahrenheit,
+}
+
+impl Default for TempUnit {
+    fn default() -> Self {
+        TempUnit::Celsius
+    }
+}
+
+impl TempUnit {
+    pub fn convert(self, c: f32) -> f32 {
+        match self {
+            TempUnit::Celsius => c,
+            TempUnit::Fahrenheit => c * 9.0 / 5.0 + 32.0,
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            TempUnit::Celsius => "°C",
+            TempUnit::Fahrenheit => "°F",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuBarConfig {
+    #[serde(default = "default_true")]
+    pub show_temp: bool,
+    #[serde(default = "default_true")]
+    pub show_cpu_load: bool,
+    #[serde(default = "default_true")]
+    pub show_ram: bool,
+    #[serde(default = "default_true")]
+    pub show_swap: bool,
+    #[serde(default)]
+    pub show_power: bool,
+    #[serde(default = "default_true")]
+    pub show_mini_graph: bool,
+}
+
+impl Default for MenuBarConfig {
+    fn default() -> Self {
+        Self {
+            show_temp: true,
+            show_cpu_load: true,
+            show_ram: true,
+            show_swap: true,
+            show_power: false,
+            show_mini_graph: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DropdownSections {
+    #[serde(default = "default_true")]
+    pub show_charts: bool,
+    #[serde(default = "default_true")]
+    pub show_per_core: bool,
+    #[serde(default = "default_true")]
+    pub show_thermals: bool,
+    #[serde(default = "default_true")]
+    pub show_memory: bool,
+    #[serde(default = "default_true")]
+    pub show_activity: bool,
+}
+
+impl Default for DropdownSections {
+    fn default() -> Self {
+        Self {
+            show_charts: true,
+            show_per_core: true,
+            show_thermals: true,
+            show_memory: true,
+            show_activity: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
+    #[serde(default)]
     pub style: DisplayStyle,
+    #[serde(default = "default_interval_secs")]
     pub interval_secs: u64,
+    #[serde(default)]
+    pub temp_unit: TempUnit,
+    #[serde(default)]
+    pub menubar: MenuBarConfig,
+    #[serde(default)]
+    pub sections: DropdownSections,
 }
 
 impl Default for AppConfig {
@@ -27,6 +129,9 @@ impl Default for AppConfig {
         Self {
             style: DisplayStyle::Compact,
             interval_secs: 2,
+            temp_unit: TempUnit::Celsius,
+            menubar: MenuBarConfig::default(),
+            sections: DropdownSections::default(),
         }
     }
 }
@@ -57,5 +162,107 @@ impl AppConfig {
                 let _ = fs::write(path, json);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_v0_1_0_json_backward_compatibility() {
+        let legacy_json = r#"{"style":"Compact","interval_secs":2}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).expect("v0.1.0 JSON should parse");
+
+        assert_eq!(cfg.style, DisplayStyle::Compact);
+        assert_eq!(cfg.interval_secs, 2);
+        assert_eq!(cfg.temp_unit, TempUnit::Celsius);
+        assert_eq!(cfg.menubar, MenuBarConfig::default());
+        assert!(cfg.menubar.show_temp);
+        assert!(cfg.menubar.show_cpu_load);
+        assert!(cfg.menubar.show_ram);
+        assert!(cfg.menubar.show_swap);
+        assert!(!cfg.menubar.show_power);
+        assert!(cfg.menubar.show_mini_graph);
+        assert_eq!(cfg.sections, DropdownSections::default());
+        assert!(cfg.sections.show_charts);
+        assert!(cfg.sections.show_per_core);
+        assert!(cfg.sections.show_thermals);
+        assert!(cfg.sections.show_memory);
+        assert!(cfg.sections.show_activity);
+    }
+
+    #[test]
+    fn test_partial_and_empty_json_defaults() {
+        let empty: AppConfig = serde_json::from_str("{}").expect("empty JSON should parse");
+        assert_eq!(empty, AppConfig::default());
+
+        let partial = r#"{
+            "style": "Detailed",
+            "temp_unit": "Fahrenheit",
+            "menubar": {
+                "show_power": true,
+                "show_ram": false
+            },
+            "sections": {
+                "show_charts": false
+            }
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(partial).expect("partial JSON should parse");
+
+        assert_eq!(cfg.style, DisplayStyle::Detailed);
+        assert_eq!(cfg.interval_secs, 2);
+        assert_eq!(cfg.temp_unit, TempUnit::Fahrenheit);
+        assert!(cfg.menubar.show_temp);
+        assert!(cfg.menubar.show_cpu_load);
+        assert!(!cfg.menubar.show_ram);
+        assert!(cfg.menubar.show_swap);
+        assert!(cfg.menubar.show_power);
+        assert!(cfg.menubar.show_mini_graph);
+        assert!(!cfg.sections.show_charts);
+        assert!(cfg.sections.show_per_core);
+        assert!(cfg.sections.show_thermals);
+        assert!(cfg.sections.show_memory);
+        assert!(cfg.sections.show_activity);
+    }
+
+    #[test]
+    fn test_config_round_trip_serialization() {
+        let original = AppConfig {
+            style: DisplayStyle::WithIcons,
+            interval_secs: 5,
+            temp_unit: TempUnit::Fahrenheit,
+            menubar: MenuBarConfig {
+                show_temp: true,
+                show_cpu_load: false,
+                show_ram: true,
+                show_swap: false,
+                show_power: true,
+                show_mini_graph: false,
+            },
+            sections: DropdownSections {
+                show_charts: false,
+                show_per_core: true,
+                show_thermals: false,
+                show_memory: true,
+                show_activity: false,
+            },
+        };
+
+        let json = serde_json::to_string_pretty(&original).expect("serialize config");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn test_temp_unit_conversion_and_symbols() {
+        assert_eq!(TempUnit::Celsius.symbol(), "°C");
+        assert_eq!(TempUnit::Fahrenheit.symbol(), "°F");
+
+        assert!((TempUnit::Celsius.convert(42.5) - 42.5).abs() < 1e-4);
+        assert!((TempUnit::Fahrenheit.convert(0.0) - 32.0).abs() < 1e-4);
+        assert!((TempUnit::Fahrenheit.convert(100.0) - 212.0).abs() < 1e-4);
+        assert!((TempUnit::Fahrenheit.convert(37.5) - 99.5).abs() < 1e-4);
+        assert!((TempUnit::Fahrenheit.convert(-40.0) - (-40.0)).abs() < 1e-4);
     }
 }

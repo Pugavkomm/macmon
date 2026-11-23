@@ -989,11 +989,13 @@ mod tests {
                     label: "P".into(),
                     freq_mhz: 3800,
                     load_pct: 42.0,
+                    cores: vec![],
                 },
                 TierInfo {
                     label: "E".into(),
                     freq_mhz: 2400,
                     load_pct: 18.0,
+                    cores: vec![],
                 },
             ],
             cpu_power_w: 4.5,
