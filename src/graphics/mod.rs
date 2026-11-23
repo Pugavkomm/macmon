@@ -287,6 +287,67 @@ mod tests {
     }
 
     #[test]
+    fn test_card_view_stretches_with_wider_menu_and_preserves_width() {
+        let mut snap = DashboardSnapshot::sample_apple_m4();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(snap.clone()));
+
+        with_autorelease_pool(|| unsafe {
+            let app_cls = objc::runtime::Class::get("NSApplication").expect("NSApplication");
+            let _: Id = msg_send![app_cls, sharedApplication];
+
+            let menu_cls = objc::runtime::Class::get("NSMenu").expect("NSMenu");
+            let item_cls = objc::runtime::Class::get("NSMenuItem").expect("NSMenuItem");
+
+            let menu: Id = msg_send![menu_cls, alloc];
+            let menu: Id = msg_send![menu, init];
+            let menu: Id = msg_send![menu, autorelease];
+
+            let cpu_view = create_card_view(CardKind::Cpu, std::sync::Arc::clone(&shared));
+            let mask: usize = msg_send![cpu_view, autoresizingMask];
+            assert_eq!(mask, 2, "card view must have NSViewWidthSizable autoresizingMask");
+
+            let empty = ns_string_auto("");
+            let item: Id = msg_send![item_cls, alloc];
+            let item: Id = msg_send![item, initWithTitle:empty action:NIL keyEquivalent:empty];
+            let item: Id = msg_send![item, autorelease];
+            let _: () = msg_send![item, setView: cpu_view];
+            let _: () = msg_send![menu, addItem: item];
+
+            let superview: Id = msg_send![cpu_view, superview];
+            assert!(!superview.is_null());
+
+            // Simulate AppKit widening NSMenuItemViewer to match a wider menu (e.g. 400pt)
+            let super_frame: NSRect = msg_send![superview, frame];
+            let _: () = msg_send![
+                superview,
+                setFrameSize: NSSize {
+                    width: 400.0,
+                    height: super_frame.size.height,
+                }
+            ];
+
+            let stretched: NSRect = msg_send![cpu_view, frame];
+            assert!(
+                (stretched.size.width - 400.0).abs() < 0.5,
+                "card view should stretch with NSMenuItemViewer, got {}",
+                stretched.size.width
+            );
+
+            // Calling update_card_frame with unchanged height OR changed height must NOT snap width back to 336
+            update_card_frame(cpu_view, &snap);
+            let after_same: NSRect = msg_send![cpu_view, frame];
+            assert!((after_same.size.width - 400.0).abs() < 0.5);
+
+            snap.visibility.show_charts = false;
+            *shared.lock().unwrap() = snap.clone();
+            update_card_frame(cpu_view, &snap);
+            let after_resize: NSRect = msg_send![cpu_view, frame];
+            assert!((after_resize.size.width - 400.0).abs() < 0.5);
+            assert!((after_resize.size.height - card_height(CardKind::Cpu, &snap)).abs() < 0.5);
+        });
+    }
+
+    #[test]
     fn test_autorelease_pool_and_menubar_widget_rendering() {
         // Smoke-test repeated allocations inside autorelease pool (no crashes or leaks)
         let snap = DashboardSnapshot::sample_apple_m4();

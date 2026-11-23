@@ -7,8 +7,8 @@ use super::layout::{
     card_height, compute_core_bar_layout, compute_memory_segments, compute_power_range,
     compute_rate_range, compute_temp_range, normalize_series, pressure_level, thermal_fill_ratio,
     thermal_level, ChartRange, Point, PressureLevel, Rect, ThermalLevel, ACTIVITY_HW_ROW_H,
-    ACTIVITY_IO_GAP, ACTIVITY_IO_ROW_H, ACTIVITY_POWER_SPARK_H, ACTIVITY_RAILS_H, CARD_BOX_W,
-    CARD_OUTER_X, CARD_OUTER_Y, CARD_PAD_Y, CARD_WIDTH, CONTENT_W, CONTENT_X, CPU_CHART_BOX_H,
+    ACTIVITY_IO_GAP, ACTIVITY_IO_ROW_H, ACTIVITY_POWER_SPARK_H, ACTIVITY_RAILS_H, CARD_OUTER_X,
+    CARD_OUTER_Y, CARD_PAD_X, CARD_PAD_Y, CARD_WIDTH, CONTENT_X, CPU_CHART_BOX_H,
     CPU_FALLBACK_BAR_H, CPU_PER_CORE_HEADER_H, LEGEND_ROW_H, MAX_DISPLAYED_SENSORS, MEM_BAR_H,
     MEM_CHART_BOX_H, MEM_LEGEND_H, MEM_SWAP_ROW_H, SECTION_HEADER_H, SENSOR_FALLBACK_H,
     SENSOR_ROW_GAP, SENSOR_ROW_H, THERMAL_CHART_BOX_H,
@@ -20,7 +20,7 @@ use super::objc_helpers::{
     clip_rounded_rect, draw_area_series, draw_circle_dot, draw_line, draw_line_series,
     draw_pill_badge_right, draw_text, fill_and_stroke_rounded_rect, fill_rounded_rect,
     measure_text_width, ns_font, restore_graphics_state, save_graphics_state,
-    set_view_needs_display, with_autorelease_pool, Id, NSRect, TextAlign, ThemeColors,
+    set_view_needs_display, with_autorelease_pool, Id, NSRect, NSSize, TextAlign, ThemeColors,
     FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR, FONT_WEIGHT_SEMIBOLD,
 };
 use objc::declare::ClassDecl;
@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, Once};
 const CARD_VIEW_CLASS_NAME: &str = "MacMonCardView";
 const IVAR_CARD_KIND: &str = "_macmonCardKind";
 const IVAR_STATE_PTR: &str = "_macmonStatePtr";
+const NS_VIEW_WIDTH_SIZABLE: usize = 1 << 1;
 
 static REGISTER_CARD_VIEW: Once = Once::new();
 
@@ -52,6 +53,10 @@ fn ensure_card_view_class() -> &'static Class {
                 card_view_is_flipped as extern "C" fn(&Object, Sel) -> BOOL,
             );
             decl.add_method(
+                sel!(setFrameSize:),
+                card_view_set_frame_size as extern "C" fn(&mut Object, Sel, NSSize),
+            );
+            decl.add_method(
                 sel!(drawRect:),
                 card_view_draw_rect as extern "C" fn(&Object, Sel, NSRect),
             );
@@ -69,6 +74,19 @@ fn ensure_card_view_class() -> &'static Class {
 
 extern "C" fn card_view_is_flipped(_this: &Object, _cmd: Sel) -> BOOL {
     YES
+}
+
+extern "C" fn card_view_set_frame_size(this: &mut Object, _cmd: Sel, new_size: NSSize) {
+    unsafe {
+        let old_bounds: NSRect = msg_send![this, bounds];
+        let superclass = Class::get("NSView").expect("NSView");
+        let _: () = msg_send![super(this, superclass), setFrameSize: new_size];
+        if (old_bounds.size.width - new_size.width).abs() > 0.5
+            || (old_bounds.size.height - new_size.height).abs() > 0.5
+        {
+            let _: () = msg_send![this, setNeedsDisplay: YES as BOOL];
+        }
+    }
 }
 
 extern "C" fn card_view_dealloc(this: &mut Object, _cmd: Sel) {
@@ -101,13 +119,14 @@ extern "C" fn card_view_draw_rect(this: &Object, _cmd: Sel, _dirty_rect: NSRect)
         };
 
         let bounds: NSRect = msg_send![this, bounds];
+        let view_w = bounds.size.width.max(CARD_WIDTH);
         let view_h = bounds.size.height;
         if view_h <= 1.0 {
             return;
         }
 
         let colors = ThemeColors::current();
-        draw_card(kind, &snapshot, view_h, &colors);
+        draw_card(kind, &snapshot, view_w, view_h, &colors);
     });
 }
 
@@ -131,6 +150,7 @@ pub fn create_card_view(kind: CardKind, shared_state: Arc<Mutex<DashboardSnapsho
         let view: Id = msg_send![cls, alloc];
         let frame = NSRect::new(0.0, 0.0, CARD_WIDTH, initial_h.max(1.0));
         let view: Id = msg_send![view, initWithFrame: frame];
+        let _: () = msg_send![view, setAutoresizingMask: NS_VIEW_WIDTH_SIZABLE];
         let obj = &mut *view;
         obj.set_ivar(IVAR_CARD_KIND, kind.as_tag());
         let boxed = Box::into_raw(Box::new(shared_state)) as *mut c_void;
@@ -139,7 +159,8 @@ pub fn create_card_view(kind: CardKind, shared_state: Arc<Mutex<DashboardSnapsho
     }
 }
 
-/// Updates `view`'s frame height to match `card_height(kind, snapshot)` if changed.
+/// Updates `view`'s frame height to match `card_height(kind, snapshot)` if changed,
+/// while preserving any wider menu width assigned by AppKit's `NSMenuItemViewer`.
 ///
 /// Reads the view's `CardKind` from its instance variable set during `create_card_view`.
 pub fn update_card_frame(view: Id, snapshot: &DashboardSnapshot) {
@@ -154,11 +175,17 @@ pub fn update_card_frame(view: Id, snapshot: &DashboardSnapshot) {
         };
         let target_h = card_height(kind, snapshot).max(1.0);
         let current: NSRect = msg_send![view, frame];
+        let target_w = current.size.width.max(CARD_WIDTH);
         if (current.size.height - target_h).abs() > 0.5
-            || (current.size.width - CARD_WIDTH).abs() > 0.5
+            || (current.size.width - target_w).abs() > 0.5
         {
-            let next = NSRect::new(current.origin.x, current.origin.y, CARD_WIDTH, target_h);
-            let _: () = msg_send![view, setFrame: next];
+            let _: () = msg_send![
+                view,
+                setFrameSize: NSSize {
+                    width: target_w,
+                    height: target_h,
+                }
+            ];
         }
     }
 }
@@ -174,28 +201,50 @@ pub fn invalidate_card_view(view: Id) {
 // Card Dispatch & Shared Chrome
 // ============================================================================
 
-pub(crate) unsafe fn draw_card(
-    kind: CardKind,
-    s: &DashboardSnapshot,
-    view_h: f64,
-    c: &ThemeColors,
-) {
-    unsafe {
-        match kind {
-            CardKind::Header => draw_header_card(s, view_h, c),
-            CardKind::Cpu => draw_cpu_card(s, view_h, c),
-            CardKind::Thermal => draw_thermal_card(s, view_h, c),
-            CardKind::Memory => draw_memory_card(s, view_h, c),
-            CardKind::Activity => draw_activity_card(s, view_h, c),
+#[derive(Clone, Copy)]
+struct CardWidthLayout {
+    box_w: f64,
+    content_w: f64,
+    content_right: f64,
+}
+
+impl CardWidthLayout {
+    fn from_view_width(view_w: f64) -> Self {
+        let w = view_w.max(CARD_WIDTH);
+        let box_w = (w - CARD_OUTER_X * 2.0).max(100.0);
+        let content_w = (box_w - CARD_PAD_X * 2.0).max(80.0);
+        Self {
+            box_w,
+            content_w,
+            content_right: CONTENT_X + content_w,
         }
     }
 }
 
-unsafe fn draw_card_surface(view_h: f64, c: &ThemeColors) {
+pub(crate) unsafe fn draw_card(
+    kind: CardKind,
+    s: &DashboardSnapshot,
+    view_w: f64,
+    view_h: f64,
+    c: &ThemeColors,
+) {
+    let wl = CardWidthLayout::from_view_width(view_w);
+    unsafe {
+        match kind {
+            CardKind::Header => draw_header_card(s, wl, view_h, c),
+            CardKind::Cpu => draw_cpu_card(s, wl, view_h, c),
+            CardKind::Thermal => draw_thermal_card(s, wl, view_h, c),
+            CardKind::Memory => draw_memory_card(s, wl, view_h, c),
+            CardKind::Activity => draw_activity_card(s, wl, view_h, c),
+        }
+    }
+}
+
+unsafe fn draw_card_surface(wl: CardWidthLayout, view_h: f64, c: &ThemeColors) {
     let box_rect = Rect::new(
         CARD_OUTER_X,
         CARD_OUTER_Y,
-        CARD_BOX_W,
+        wl.box_w,
         (view_h - CARD_OUTER_Y * 2.0).max(0.0),
     );
     unsafe {
@@ -291,11 +340,16 @@ fn thermal_color(temp_c: f32, c: &ThemeColors) -> Id {
 // Card 1 — Header
 // ============================================================================
 
-unsafe fn draw_header_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
+unsafe fn draw_header_card(
+    s: &DashboardSnapshot,
+    wl: CardWidthLayout,
+    view_h: f64,
+    c: &ThemeColors,
+) {
     unsafe {
-        draw_card_surface(view_h, c);
+        draw_card_surface(wl, view_h, c);
 
-        let content_right = CONTENT_X + CONTENT_W;
+        let content_right = wl.content_right;
         let pill_font = ns_font(9.5, FONT_WEIGHT_SEMIBOLD, true);
         let pill_h = 18.0;
         let pill_y = (view_h - pill_h) * 0.5;
@@ -328,7 +382,7 @@ unsafe fn draw_header_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) 
             None,
         );
 
-        let left_w = (CONTENT_W - power_w - ver_w - 13.0).max(80.0);
+        let left_w = (wl.content_w - power_w - ver_w - 13.0).max(80.0);
 
         // Title: ` Apple M4`
         let title_font = ns_font(12.5, FONT_WEIGHT_BOLD, false);
@@ -363,9 +417,14 @@ unsafe fn draw_header_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) 
 // Card 2 — Processor & GPU
 // ============================================================================
 
-unsafe fn draw_cpu_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
+unsafe fn draw_cpu_card(
+    s: &DashboardSnapshot,
+    wl: CardWidthLayout,
+    view_h: f64,
+    c: &ThemeColors,
+) {
     unsafe {
-        draw_card_surface(view_h, c);
+        draw_card_surface(wl, view_h, c);
 
         let mut y = CARD_OUTER_Y + CARD_PAD_Y;
         let header_font = ns_font(9.5, FONT_WEIGHT_BOLD, false);
@@ -395,7 +454,12 @@ unsafe fn draw_cpu_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
         };
         draw_text(
             &summary,
-            Rect::new(CONTENT_X + 114.0, y - 0.5, CONTENT_W - 114.0, SECTION_HEADER_H),
+            Rect::new(
+                CONTENT_X + 114.0,
+                y - 0.5,
+                wl.content_w - 114.0,
+                SECTION_HEADER_H,
+            ),
             summary_font,
             c.label,
             TextAlign::Right,
@@ -414,7 +478,7 @@ unsafe fn draw_cpu_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
                 TextAlign::Left,
             );
 
-            let mut rx = CONTENT_X + CONTENT_W;
+            let mut rx = wl.content_right;
             if !s.history.gpu_load.is_empty() {
                 let w = draw_legend_item_right(rx, y, "GPU", c.purple, c.secondary_label, leg_font);
                 rx -= w + 6.0;
@@ -433,7 +497,7 @@ unsafe fn draw_cpu_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
 
             y += LEGEND_ROW_H + 2.0;
 
-            let chart_box = Rect::new(CONTENT_X, y, CONTENT_W, CPU_CHART_BOX_H);
+            let chart_box = Rect::new(CONTENT_X, y, wl.content_w, CPU_CHART_BOX_H);
             let plot = draw_grid_chart_frame(chart_box, "100%", "50%", "0%", c);
 
             // E-Core series (back)
@@ -478,7 +542,7 @@ unsafe fn draw_cpu_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
                     TextAlign::Left,
                 );
 
-                let mut rx = CONTENT_X + CONTENT_W;
+                let mut rx = wl.content_right;
                 if p_count > 0 {
                     let lbl = format!("P-Core ({})", p_count);
                     let w =
@@ -493,7 +557,7 @@ unsafe fn draw_cpu_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
 
                 y += CPU_PER_CORE_HEADER_H + 4.0;
 
-                let (bars, _) = compute_core_bar_layout(&s.cores, CONTENT_X, y, CONTENT_W);
+                let (bars, _) = compute_core_bar_layout(&s.cores, CONTENT_X, y, wl.content_w);
                 let pct_font = ns_font(7.5, FONT_WEIGHT_MEDIUM, true);
                 let name_font = ns_font(8.5, FONT_WEIGHT_SEMIBOLD, false);
                 let freq_font = ns_font(7.0, FONT_WEIGHT_REGULAR, true);
@@ -574,7 +638,7 @@ unsafe fn draw_cpu_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
                     c.secondary_label,
                     TextAlign::Left,
                 );
-                let track = Rect::new(CONTENT_X + 66.0, y + 5.0, CONTENT_W - 108.0, 7.0);
+                let track = Rect::new(CONTENT_X + 66.0, y + 5.0, wl.content_w - 108.0, 7.0);
                 fill_rounded_rect(track, 3.5, c.track_fill);
                 let fill_w = (s.cpu_load_pct.clamp(0.0, 100.0) as f64 / 100.0) * track.w;
                 if fill_w > 0.5 {
@@ -587,7 +651,7 @@ unsafe fn draw_cpu_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
                 let pct = format!("{:.1}%", s.cpu_load_pct.clamp(0.0, 100.0));
                 draw_text(
                     &pct,
-                    Rect::new(CONTENT_X + CONTENT_W - 38.0, y + 1.0, 38.0, CPU_FALLBACK_BAR_H),
+                    Rect::new(wl.content_right - 38.0, y + 1.0, 38.0, CPU_FALLBACK_BAR_H),
                     lbl_font,
                     c.label,
                     TextAlign::Right,
@@ -601,9 +665,14 @@ unsafe fn draw_cpu_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
 // Card 3 — Thermals
 // ============================================================================
 
-unsafe fn draw_thermal_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
+unsafe fn draw_thermal_card(
+    s: &DashboardSnapshot,
+    wl: CardWidthLayout,
+    view_h: f64,
+    c: &ThemeColors,
+) {
     unsafe {
-        draw_card_surface(view_h, c);
+        draw_card_surface(wl, view_h, c);
 
         let mut y = CARD_OUTER_Y + CARD_PAD_Y;
         let header_font = ns_font(9.5, FONT_WEIGHT_BOLD, false);
@@ -633,7 +702,12 @@ unsafe fn draw_thermal_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors)
 
         draw_text(
             &summary,
-            Rect::new(CONTENT_X + 70.0, y - 0.5, CONTENT_W - 70.0, SECTION_HEADER_H),
+            Rect::new(
+                CONTENT_X + 70.0,
+                y - 0.5,
+                wl.content_w - 70.0,
+                SECTION_HEADER_H,
+            ),
             summary_font,
             c.label,
             TextAlign::Right,
@@ -663,7 +737,7 @@ unsafe fn draw_thermal_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors)
                 })
                 .unwrap_or(c.orange);
 
-            let mut rx = CONTENT_X + CONTENT_W;
+            let mut rx = wl.content_right;
             if !s.history.gpu_temp_c.is_empty() {
                 let w = draw_legend_item_right(rx, y, "GPU", c.purple, c.secondary_label, leg_font);
                 rx -= w + 7.0;
@@ -676,7 +750,7 @@ unsafe fn draw_thermal_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors)
             let mid_lbl = scale.format_temp_short(range.mid());
             let bot_lbl = scale.format_temp_short(range.min);
 
-            let chart_box = Rect::new(CONTENT_X, y, CONTENT_W, THERMAL_CHART_BOX_H);
+            let chart_box = Rect::new(CONTENT_X, y, wl.content_w, THERMAL_CHART_BOX_H);
             let plot = draw_grid_chart_frame(chart_box, &top_lbl, &mid_lbl, &bot_lbl, c);
 
             if !s.history.gpu_temp_c.is_empty() {
@@ -696,7 +770,7 @@ unsafe fn draw_thermal_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors)
         let displayed = s.sensors.len().min(MAX_DISPLAYED_SENSORS);
         if displayed > 0 {
             let col_gap = 10.0;
-            let col_w = (CONTENT_W - col_gap) * 0.5;
+            let col_w = (wl.content_w - col_gap) * 0.5;
             let name_font = ns_font(9.0, FONT_WEIGHT_MEDIUM, false);
             let val_font = ns_font(9.0, FONT_WEIGHT_SEMIBOLD, true);
 
@@ -735,7 +809,7 @@ unsafe fn draw_thermal_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors)
             let empty_font = ns_font(9.5, FONT_WEIGHT_REGULAR, false);
             draw_text(
                 "No additional thermal sensors reported",
-                Rect::new(CONTENT_X, y, CONTENT_W, SENSOR_FALLBACK_H),
+                Rect::new(CONTENT_X, y, wl.content_w, SENSOR_FALLBACK_H),
                 empty_font,
                 c.tertiary_label,
                 TextAlign::Left,
@@ -748,9 +822,14 @@ unsafe fn draw_thermal_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors)
 // Card 4 — Memory & Swap
 // ============================================================================
 
-unsafe fn draw_memory_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
+unsafe fn draw_memory_card(
+    s: &DashboardSnapshot,
+    wl: CardWidthLayout,
+    view_h: f64,
+    c: &ThemeColors,
+) {
     unsafe {
-        draw_card_surface(view_h, c);
+        draw_card_surface(wl, view_h, c);
 
         let mut y = CARD_OUTER_Y + CARD_PAD_Y;
         let mem = &s.memory;
@@ -767,7 +846,7 @@ unsafe fn draw_memory_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) 
         );
 
         // Rightmost color-coded Pressure Badge Pill
-        let content_right = CONTENT_X + CONTENT_W;
+        let content_right = wl.content_right;
         let pill_w = if let Some(p) = mem.pressure_pct {
             let (label_txt, accent) = match pressure_level(p) {
                 PressureLevel::Normal => (format!("Normal {}%", p), c.green),
@@ -812,8 +891,8 @@ unsafe fn draw_memory_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) 
         y += SECTION_HEADER_H + 7.0;
 
         // 1. Segmented Visual Memory Bar (10pt tall, clipped rounded capsule)
-        let bar_rect = Rect::new(CONTENT_X, y, CONTENT_W, MEM_BAR_H);
-        let segs = compute_memory_segments(mem, CONTENT_W);
+        let bar_rect = Rect::new(CONTENT_X, y, wl.content_w, MEM_BAR_H);
+        let segs = compute_memory_segments(mem, wl.content_w);
 
         save_graphics_state();
         clip_rounded_rect(bar_rect, 5.0);
@@ -838,7 +917,7 @@ unsafe fn draw_memory_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) 
 
         // 2. 4-Item Color-Dot Legend Row
         let leg_font = ns_font(8.5, FONT_WEIGHT_MEDIUM, true);
-        let col_w = CONTENT_W / 4.0;
+        let col_w = wl.content_w / 4.0;
         let legend_entries = [
             ("Wired", mem.wired_gb, c.orange),
             ("Active", mem.active_gb, c.blue),
@@ -877,7 +956,7 @@ unsafe fn draw_memory_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) 
         if vram_str.is_empty() {
             draw_text(
                 &swap_str,
-                Rect::new(CONTENT_X, y, CONTENT_W, MEM_SWAP_ROW_H),
+                Rect::new(CONTENT_X, y, wl.content_w, MEM_SWAP_ROW_H),
                 sub_font,
                 c.secondary_label,
                 TextAlign::Left,
@@ -885,7 +964,7 @@ unsafe fn draw_memory_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) 
         } else {
             draw_text(
                 &swap_str,
-                Rect::new(CONTENT_X, y, CONTENT_W * 0.54, MEM_SWAP_ROW_H),
+                Rect::new(CONTENT_X, y, wl.content_w * 0.54, MEM_SWAP_ROW_H),
                 sub_font,
                 c.secondary_label,
                 TextAlign::Left,
@@ -893,9 +972,9 @@ unsafe fn draw_memory_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) 
             draw_text(
                 &vram_str,
                 Rect::new(
-                    CONTENT_X + CONTENT_W * 0.54,
+                    CONTENT_X + wl.content_w * 0.54,
                     y,
-                    CONTENT_W * 0.46,
+                    wl.content_w * 0.46,
                     MEM_SWAP_ROW_H,
                 ),
                 sub_font,
@@ -923,7 +1002,7 @@ unsafe fn draw_memory_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) 
                 _ => c.green,
             };
 
-            let mut rx = CONTENT_X + CONTENT_W;
+            let mut rx = wl.content_right;
             if !s.history.memory_pressure.is_empty() {
                 let w = draw_legend_item_right(
                     rx,
@@ -938,7 +1017,7 @@ unsafe fn draw_memory_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) 
             let _ = draw_legend_item_right(rx, y, "RAM", c.blue, c.secondary_label, cl_font);
             y += LEGEND_ROW_H + 2.0;
 
-            let chart_box = Rect::new(CONTENT_X, y, CONTENT_W, MEM_CHART_BOX_H);
+            let chart_box = Rect::new(CONTENT_X, y, wl.content_w, MEM_CHART_BOX_H);
             let plot = draw_grid_chart_frame(chart_box, "100%", "50%", "0%", c);
 
             if !s.history.ram_pct.is_empty() {
@@ -968,9 +1047,14 @@ unsafe fn stroke_rounded_rect_subtle(rect: Rect, radius: f64, c: &ThemeColors) {
 // Card 5 — Power & Activity
 // ============================================================================
 
-unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors) {
+unsafe fn draw_activity_card(
+    s: &DashboardSnapshot,
+    wl: CardWidthLayout,
+    view_h: f64,
+    c: &ThemeColors,
+) {
     unsafe {
-        draw_card_surface(view_h, c);
+        draw_card_surface(wl, view_h, c);
 
         let mut y = CARD_OUTER_Y + CARD_PAD_Y;
         let act = &s.activity;
@@ -988,7 +1072,12 @@ unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors
         let power_summary = format!("SoC {:.1} W • Sys {:.1} W", act.soc_power_w, act.sys_power_w);
         draw_text(
             &power_summary,
-            Rect::new(CONTENT_X + 126.0, y - 0.5, CONTENT_W - 126.0, SECTION_HEADER_H),
+            Rect::new(
+                CONTENT_X + 126.0,
+                y - 0.5,
+                wl.content_w - 126.0,
+                SECTION_HEADER_H,
+            ),
             summary_font,
             c.label,
             TextAlign::Right,
@@ -1007,7 +1096,7 @@ unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors
         }
 
         let gap = 4.0;
-        let pill_w = (CONTENT_W - gap * (rails.len() - 1) as f64) / rails.len() as f64;
+        let pill_w = (wl.content_w - gap * (rails.len() - 1) as f64) / rails.len() as f64;
         let rail_lbl_font = ns_font(7.5, FONT_WEIGHT_BOLD, false);
         let rail_val_font = ns_font(9.5, FONT_WEIGHT_SEMIBOLD, true);
 
@@ -1041,7 +1130,7 @@ unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors
         // 2. Mini SoC Power Sparkline
         if s.visibility.show_charts {
             y += 6.0;
-            let box_rect = Rect::new(CONTENT_X, y, CONTENT_W, ACTIVITY_POWER_SPARK_H);
+            let box_rect = Rect::new(CONTENT_X, y, wl.content_w, ACTIVITY_POWER_SPARK_H);
             fill_and_stroke_rounded_rect(
                 box_rect,
                 5.5,
@@ -1080,7 +1169,7 @@ unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors
             let plot = Rect::new(
                 CONTENT_X + 72.0,
                 y + 4.5,
-                CONTENT_W - 78.0,
+                wl.content_w - 78.0,
                 ACTIVITY_POWER_SPARK_H - 9.0,
             );
             draw_line(
@@ -1111,7 +1200,7 @@ unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors
                 y: y - 3.5,
             },
             Point {
-                x: CONTENT_X + CONTENT_W,
+                x: wl.content_right,
                 y: y - 3.5,
             },
             0.5,
@@ -1136,7 +1225,7 @@ unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors
         draw_circle_dot(CONTENT_X + 3.0, y + 6.5, 2.5, fan_dot);
         draw_text(
             &fan_text,
-            Rect::new(CONTENT_X + 9.0, y + 1.0, CONTENT_W * 0.47 - 9.0, ACTIVITY_HW_ROW_H),
+            Rect::new(CONTENT_X + 9.0, y + 1.0, wl.content_w * 0.47 - 9.0, ACTIVITY_HW_ROW_H),
             hw_font,
             c.secondary_label,
             TextAlign::Left,
@@ -1161,8 +1250,8 @@ unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors
         } else {
             ("Power: AC Power".to_string(), c.green)
         };
-        let bat_w = measure_text_width(&bat_text, hw_font).ceil().min(CONTENT_W * 0.50);
-        let bat_x = CONTENT_X + CONTENT_W - bat_w;
+        let bat_w = measure_text_width(&bat_text, hw_font).ceil().min(wl.content_w * 0.50);
+        let bat_x = wl.content_right - bat_w;
         draw_circle_dot(bat_x - 5.5, y + 6.5, 2.5, bat_dot);
         draw_text(
             &bat_text,
@@ -1176,6 +1265,7 @@ unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors
         // 4. Disk I/O Row + Compact Mini-Sparkline
         draw_io_sparkline_row(
             y,
+            wl.content_w,
             "DISK I/O",
             "R",
             "W",
@@ -1196,6 +1286,7 @@ unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors
         // 5. Network Row + Compact Mini-Sparkline
         draw_io_sparkline_row(
             y,
+            wl.content_w,
             "NETWORK",
             "↓",
             "↑",
@@ -1217,6 +1308,7 @@ unsafe fn draw_activity_card(s: &DashboardSnapshot, view_h: f64, c: &ThemeColors
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_io_sparkline_row(
     y: f64,
+    content_w: f64,
     title: &str,
     primary_tag: &str,
     secondary_tag: &str,
@@ -1233,7 +1325,7 @@ unsafe fn draw_io_sparkline_row(
         let tag_font = ns_font(7.5, FONT_WEIGHT_MEDIUM, false);
         let rate_font = ns_font(9.0, FONT_WEIGHT_SEMIBOLD, true);
 
-        let text_w = if show_sparkline { 174.0 } else { CONTENT_W };
+        let text_w = if show_sparkline { 174.0 } else { content_w };
         draw_text(
             title,
             Rect::new(CONTENT_X, y + 0.5, 58.0, 10.0),
@@ -1273,7 +1365,7 @@ unsafe fn draw_io_sparkline_row(
         );
 
         if show_sparkline {
-            let spark_w = CONTENT_W - text_w - 6.0;
+            let spark_w = content_w - text_w - 6.0;
             let spark_box = Rect::new(CONTENT_X + text_w + 6.0, y + 1.0, spark_w, ACTIVITY_IO_ROW_H - 2.0);
             fill_and_stroke_rounded_rect(
                 spark_box,
