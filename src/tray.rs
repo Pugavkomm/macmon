@@ -266,6 +266,7 @@ pub fn render_visibility_from_config(config: &AppConfig) -> RenderVisibility {
         show_memory: config.sections.show_memory,
         show_activity: config.sections.show_activity,
         show_processes: config.sections.show_processes,
+        show_forecast: false,
     }
 }
 
@@ -1002,9 +1003,9 @@ pub struct TrayUi {
     pub menu: Id,
     pub _action_handler: Id,
 
-    // 6 graphical dashboard cards (indexed by CardKind 0..6)
-    pub card_items: [Id; 6],
-    pub card_views: [Id; 6],
+    // Graphical dashboard cards (indexed by CardKind 0..CardKind::COUNT)
+    pub card_items: [Id; CardKind::COUNT],
+    pub card_views: [Id; CardKind::COUNT],
 
     // Action items
     pub item_purge: Id,
@@ -1118,8 +1119,8 @@ impl TrayUi {
             // 3. Lazy render state + 6 custom native Retina NSView dashboard cards
             let render_state = LazyRenderState::new(&config);
             let vis = render_visibility_from_config(&config);
-            let mut card_items = [NIL; 6];
-            let mut card_views = [NIL; 6];
+            let mut card_items = [NIL; CardKind::COUNT];
+            let mut card_views = [NIL; CardKind::COUNT];
 
             for kind in CardKind::ALL {
                 let idx = kind.as_tag() as usize;

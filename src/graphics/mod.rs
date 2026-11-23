@@ -22,10 +22,11 @@ pub mod preview;
 pub use cards::{create_card_view, invalidate_card_view, update_card_frame};
 pub use hud::{render_hud_preview_png, FloatingHud, HUD_HEIGHT, HUD_WIDTH};
 pub use layout::{
-    card_height, compute_auto_range, compute_core_bar_layout, compute_memory_segments,
-    compute_power_range, compute_rate_range, compute_temp_range, normalize_series, pressure_level,
-    thermal_fill_ratio, thermal_level, visible_cards, ChartRange, CoreBarRect, MemorySegments,
-    Point, PressureLevel, Rect, ThermalLevel, CARD_WIDTH,
+    card_height, compute_auto_range, compute_core_bar_layout, compute_forecast_temp_range,
+    compute_memory_segments, compute_power_range, compute_rate_range, compute_temp_range,
+    has_forecast_temp_chart, normalize_series, pressure_level, thermal_fill_ratio, thermal_level,
+    visible_cards, ChartRange, CoreBarRect, MemorySegments, Point, PressureLevel, Rect,
+    ThermalLevel, CARD_WIDTH,
 };
 pub use menubar::{
     render_menubar_widget_image, render_menubar_widget_image_with_contrast, MENUBAR_WIDGET_H,
@@ -34,8 +35,8 @@ pub use menubar::{
 pub use model::{
     format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
     ActivitySnapshot, BatteryHealthSnapshot, CardKind, CoreSample, DashboardSnapshot, FanSample,
-    HistorySeries, MemorySnapshot, ProcessSample, RenderVisibility, SensorSample, TempScale,
-    ThemeStyle,
+    ForecastMetricSummary, ForecastSnapshot, ForecastTimelineSeries, HistorySeries, MemorySnapshot,
+    ProcessSample, RenderVisibility, SensorSample, TempScale, ThemeStyle,
 };
 pub use objc_helpers::{
     ns_font, ns_string_auto, with_autorelease_pool, Id, LineStyle, NSPoint, NSRect, NSSize,
@@ -547,6 +548,128 @@ mod tests {
             let bytes = std::fs::read(p).expect("read grayscale PNG");
             assert!(bytes.starts_with(&png_magic));
             assert!(bytes.len() > 5_000, "grayscale PNG unexpectedly small: {}", bytes.len());
+        }
+    }
+
+    #[test]
+    fn test_forecast_card_visibility_and_dynamic_height() {
+        assert_eq!(CardKind::COUNT, 7);
+        assert_eq!(CardKind::ALL.len(), CardKind::COUNT);
+        assert_eq!(CardKind::Forecast.as_tag(), 6);
+        assert_eq!(CardKind::from_tag(6), Some(CardKind::Forecast));
+        assert_eq!(CardKind::from_tag(7), None);
+
+        // Default visibility keeps Forecast card disabled so default previews stay unchanged
+        let default_snap = DashboardSnapshot::sample_apple_m4();
+        assert!(!default_snap.visibility.show_forecast);
+        assert!(!CardKind::Forecast.is_visible(default_snap.visibility));
+        assert_eq!(card_height(CardKind::Forecast, &default_snap), 0.0);
+        assert!(!visible_cards(&default_snap).contains(&CardKind::Forecast));
+
+        // Sample with forecast enabled has non-zero height and both charts
+        let mut snap = DashboardSnapshot::sample_apple_m4_with_forecast();
+        assert!(snap.visibility.show_forecast);
+        assert!(CardKind::Forecast.is_visible(snap.visibility));
+        assert!(visible_cards(&snap).contains(&CardKind::Forecast));
+        assert!(has_forecast_temp_chart(&snap));
+
+        let full_h = card_height(CardKind::Forecast, &snap);
+        assert!(full_h > 200.0, "expected full forecast card height > 200, got {full_h}");
+
+        // Auto-scaled temp range includes past actual, past predicted, and future confidence band
+        let tr = compute_forecast_temp_range(&snap.forecast.temp_timeline);
+        assert!(tr.min <= 45.0 && tr.max >= 55.0 && tr.max - tr.min >= 20.0);
+        assert!((TempScale::Fahrenheit.convert_delta(1.0) - 1.8).abs() < 1e-4);
+
+        // Removing temp forecast data hides the second chart and shrinks height cleanly
+        snap.forecast.cpu_temp_c = None;
+        snap.forecast.temp_timeline = ForecastTimelineSeries::default();
+        assert!(!has_forecast_temp_chart(&snap));
+        let single_chart_h = card_height(CardKind::Forecast, &snap);
+        assert!(single_chart_h < full_h && single_chart_h > 100.0);
+
+        // Hiding charts shrinks further to header + tiles + footer
+        snap.visibility.show_charts = false;
+        let no_charts_h = card_height(CardKind::Forecast, &snap);
+        assert!(no_charts_h < single_chart_h && no_charts_h > 60.0);
+
+        // Disabling forecast collapses height cleanly to 0
+        snap.visibility.show_forecast = false;
+        assert_eq!(card_height(CardKind::Forecast, &snap), 0.0);
+    }
+
+    #[test]
+    fn test_forecast_card_view_and_previews_png() {
+        let mut snap = DashboardSnapshot::sample_apple_m4_with_forecast();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(snap.clone()));
+
+        with_autorelease_pool(|| unsafe {
+            let view = create_card_view(CardKind::Forecast, std::sync::Arc::clone(&shared));
+            assert!(!view.is_null());
+            let initial: NSRect = msg_send![view, frame];
+            assert!((initial.size.height - card_height(CardKind::Forecast, &snap)).abs() < 0.5);
+
+            snap.visibility.show_charts = false;
+            *shared.lock().unwrap() = snap.clone();
+            update_card_frame(view, &snap);
+            invalidate_card_view(view);
+            let updated: NSRect = msg_send![view, frame];
+            assert!(updated.size.height < initial.size.height);
+            assert!((updated.size.height - card_height(CardKind::Forecast, &snap)).abs() < 0.5);
+        });
+
+        let out_dir = std::env::var("MACMON_PREVIEW_OUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("macmon_v2_graphics_previews"));
+
+        let snap_full = DashboardSnapshot::sample_apple_m4_with_forecast();
+        let dark_path = out_dir.join("forecast_dashboard_dark.png");
+        let light_path = out_dir.join("forecast_dashboard_light.png");
+        render_dashboard_preview_png(&snap_full, true, &dark_path)
+            .expect("Forecast Dark Mode preview");
+        render_dashboard_preview_png(&snap_full, false, &light_path)
+            .expect("Forecast Light Mode preview");
+
+        let mut snap_gray = snap_full.clone();
+        snap_gray.theme_style = ThemeStyle::Grayscale;
+        let gray_dark_path = out_dir.join("forecast_dashboard_grayscale_dark.png");
+        let gray_light_path = out_dir.join("forecast_dashboard_grayscale_light.png");
+        render_dashboard_preview_png(&snap_gray, true, &gray_dark_path)
+            .expect("Forecast Grayscale Dark preview");
+        render_dashboard_preview_png(&snap_gray, false, &gray_light_path)
+            .expect("Forecast Grayscale Light preview");
+
+        // Also smoke-test Fahrenheit full forecast + Warmup empty state rendering
+        let mut snap_f = snap_full.clone();
+        snap_f.temp_scale = TempScale::Fahrenheit;
+        snap_f.high_contrast_borders = false;
+        let f_light_path = out_dir.join("forecast_dashboard_fahrenheit_light.png");
+        render_dashboard_preview_png(&snap_f, false, &f_light_path)
+            .expect("Forecast Fahrenheit Light preview");
+
+        let mut snap_warmup = DashboardSnapshot::sample_apple_m4();
+        snap_warmup.visibility.show_forecast = true;
+        snap_warmup.temp_scale = TempScale::Fahrenheit;
+        snap_warmup.high_contrast_borders = false;
+        snap_warmup.forecast.enabled = true;
+        snap_warmup.forecast.elapsed_secs = 20;
+        snap_warmup.forecast.algorithm_name = "Holt Damped + Thermal".to_string();
+        let warmup_path = out_dir.join("forecast_dashboard_warmup_f.png");
+        render_dashboard_preview_png(&snap_warmup, false, &warmup_path)
+            .expect("Forecast Warmup Fahrenheit Light preview");
+
+        let png_magic = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        for p in [
+            &dark_path,
+            &light_path,
+            &gray_dark_path,
+            &gray_light_path,
+            &f_light_path,
+            &warmup_path,
+        ] {
+            let bytes = std::fs::read(p).expect("read forecast PNG");
+            assert!(bytes.starts_with(&png_magic));
+            assert!(bytes.len() > 10_000, "forecast PNG unexpectedly small: {}", bytes.len());
         }
     }
 }
