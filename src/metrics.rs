@@ -179,6 +179,7 @@ pub struct SystemMetrics {
     pub battery_charging: Option<bool>,
     pub battery_plugged: Option<bool>,
     pub battery_details: Option<crate::battery::BatteryDetails>,
+    pub sleep_stats: Option<crate::vampire::PmsetSleepStats>,
 
     // Detailed Memory
     pub ram_used_bytes: u64,
@@ -233,6 +234,7 @@ impl Default for SystemMetrics {
             battery_charging: None,
             battery_plugged: None,
             battery_details: None,
+            sleep_stats: None,
             ram_used_bytes: 0,
             ram_total_bytes: 0,
             swap_used_bytes: 0,
@@ -606,6 +608,7 @@ impl SystemMetrics {
             battery_charging: m.battery_charging,
             battery_plugged: m.battery_plugged,
             battery_details: None,
+            sleep_stats: None,
             ram_used_bytes: m.memory.ram_usage,
             ram_total_bytes: m.memory.ram_total,
             swap_used_bytes: m.memory.swap_usage,

@@ -6,15 +6,17 @@ use crate::forecast::{
     ForecastEngine, ForecastMetricReport, ForecastSampleInput, ForecastTimelineReport,
 };
 use crate::graphics::{
-    self, ActivitySnapshot, AnomalyBadgeSnapshot, BatteryHealthSnapshot, CardKind, CoreSample,
-    DashboardSnapshot, DiagnosticsSnapshot, FanSample, FloatingHud, ForecastMetricSummary,
-    ForecastSnapshot, ForecastTimelineSeries, MemorySnapshot, ProcessSample, RenderVisibility,
-    SensorSample, TempScale, FONT_WEIGHT_REGULAR, ns_font, ns_string_auto, with_autorelease_pool,
+    self, ActivitySnapshot, AnomalyBadgeSnapshot, BatteryHealthSnapshot, BatteryVampireSnapshot,
+    CardKind, CoreSample, DashboardSnapshot, DiagnosticsSnapshot, FanSample, FloatingHud,
+    ForecastMetricSummary, ForecastSnapshot, ForecastTimelineSeries, MemorySnapshot, ProcessSample,
+    RenderVisibility, SensorSample, SleepBlockerSnapshot, SleepDrainSnapshot, TempScale,
+    VampireProcessSnapshot, FONT_WEIGHT_REGULAR, ns_font, ns_string_auto, with_autorelease_pool,
 };
 use crate::history::MetricsHistory;
 use crate::metrics::{FanInfo, SystemMetrics, TierInfo};
 use crate::processes::{format_mem_compact, ProcessSampler, TopProcesses};
 use crate::report;
+use crate::vampire::{VampireReport, VampireSampler};
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
 use std::ffi::c_void;
@@ -274,6 +276,7 @@ pub fn render_visibility_from_config(config: &AppConfig) -> RenderVisibility {
         show_processes: config.sections.show_processes,
         show_forecast: config.forecast_enabled,
         show_silicon_die: config.silicon_die_enabled,
+        show_battery_vampire: config.battery_vampire_enabled,
     }
 }
 
@@ -588,6 +591,74 @@ pub fn sync_dashboard_diagnostics(
     };
 }
 
+/// Computes positive reference wattage for proportional per-process wattage attribution.
+pub fn reference_power_for_vampire(m: &SystemMetrics) -> f32 {
+    if let Some(net) = m.battery_details.and_then(|d| d.net_power_w) {
+        if net < -0.2 {
+            return net.abs();
+        }
+    }
+    m.sys_power_w.max(m.soc_power_w).max(1.5)
+}
+
+/// Synchronizes Battery Vampire, Wakeups & Sleep Drain report into `DashboardSnapshot`.
+pub fn sync_dashboard_vampire(
+    dst: &mut DashboardSnapshot,
+    report: &VampireReport,
+    enabled: bool,
+) {
+    if !enabled {
+        dst.vampire = BatteryVampireSnapshot::default();
+        return;
+    }
+    dst.vampire = BatteryVampireSnapshot {
+        enabled: true,
+        ready: report.ready,
+        total_pkg_wakeups_per_sec: report.total_pkg_wakeups_per_sec,
+        total_intr_wakeups_per_sec: report.total_intr_wakeups_per_sec,
+        top_vampires: report
+            .top_vampires
+            .iter()
+            .map(|v| VampireProcessSnapshot {
+                pid: v.pid,
+                name: v.name.clone(),
+                energy_impact: v.energy_impact,
+                cpu_pct: v.cpu_pct,
+                pkg_wakeups_per_sec: v.pkg_wakeups_per_sec,
+                intr_wakeups_per_sec: v.intr_wakeups_per_sec,
+                disk_mb_per_sec: v.disk_mb_per_sec,
+                est_watts: v.est_watts,
+                preventing_sleep: v.preventing_sleep,
+                tag_label: v.tag.label().to_string(),
+                severity: v.tag.severity(),
+            })
+            .collect(),
+        sleep_blockers: report
+            .sleep_blockers
+            .iter()
+            .map(|b| SleepBlockerSnapshot {
+                pid: b.pid,
+                name: b.name.clone(),
+                scope: b.scope_label().to_string(),
+                reason: b.reason.clone(),
+            })
+            .collect(),
+        last_sleep: report.last_sleep.as_ref().map(|ls| SleepDrainSnapshot {
+            duration_secs: ls.duration_secs,
+            wake_reason: ls.wake_reason.clone(),
+            drain_pct: ls.drain_pct,
+            drain_mah: ls.drain_mah,
+            drain_pct_per_hr: ls.drain_pct_per_hr,
+            on_battery: ls.on_battery,
+            dark_wakes_delta: ls.dark_wakes_delta,
+            high_sleep_drain: ls.high_sleep_drain,
+        }),
+        sleep_count: report.pmset_stats.map(|s| s.sleep_count),
+        dark_wake_count: report.pmset_stats.map(|s| s.dark_wake_count),
+        user_wake_count: report.pmset_stats.map(|s| s.user_wake_count),
+    };
+}
+
 /// Builds a fresh `DashboardSnapshot` from `(&SystemMetrics, &MetricsHistory, &AppConfig)`.
 pub fn build_dashboard_snapshot(
     m: &SystemMetrics,
@@ -866,6 +937,7 @@ pub const TAG_TOGGLE_HUD: isize = 304;
 pub const TAG_TOGGLE_FORECAST: isize = 305;
 pub const TAG_EXPORT_REPORT: isize = 306;
 pub const TAG_TOGGLE_SILICON_DIE: isize = 307;
+pub const TAG_TOGGLE_BATTERY_VAMPIRE: isize = 308;
 
 // Menu Bar Metric Toggles
 pub const TAG_MB_MINI_GRAPH: isize = 401;
@@ -922,6 +994,9 @@ pub fn apply_config_action(config: &mut AppConfig, tag: isize) -> bool {
         TAG_TOGGLE_HUD => config.hud.enabled = !config.hud.enabled,
         TAG_TOGGLE_FORECAST => config.forecast_enabled = !config.forecast_enabled,
         TAG_TOGGLE_SILICON_DIE => config.silicon_die_enabled = !config.silicon_die_enabled,
+        TAG_TOGGLE_BATTERY_VAMPIRE => {
+            config.battery_vampire_enabled = !config.battery_vampire_enabled
+        }
 
         TAG_TEMP_CELSIUS => config.temp_unit = TempUnit::Celsius,
         TAG_TEMP_FAHRENHEIT => config.temp_unit = TempUnit::Fahrenheit,
@@ -949,6 +1024,7 @@ pub struct LazyRenderState {
     pub process_sample_count: AtomicU64,
     pub forecast_sample_count: AtomicU64,
     pub diagnostics_sample_count: AtomicU64,
+    pub vampire_sample_count: AtomicU64,
     pub history: MetricsHistory,
     pub forecast_engine: ForecastEngine,
     pub last_forecast_tick: Option<std::time::Instant>,
@@ -958,6 +1034,9 @@ pub struct LazyRenderState {
     pub process_sampler: ProcessSampler,
     pub latest_processes: TopProcesses,
     pub processes_warming_up: bool,
+    pub vampire_sampler: VampireSampler,
+    pub latest_vampires: VampireReport,
+    pub vampires_warming_up: bool,
     pub shared_snapshot: Arc<Mutex<DashboardSnapshot>>,
 }
 
@@ -979,6 +1058,7 @@ impl LazyRenderState {
             process_sample_count: AtomicU64::new(0),
             forecast_sample_count: AtomicU64::new(0),
             diagnostics_sample_count: AtomicU64::new(0),
+            vampire_sample_count: AtomicU64::new(0),
             history: MetricsHistory::new(),
             forecast_engine: ForecastEngine::new(),
             last_forecast_tick: None,
@@ -988,6 +1068,9 @@ impl LazyRenderState {
             process_sampler: ProcessSampler::new(),
             latest_processes: TopProcesses::default(),
             processes_warming_up: false,
+            vampire_sampler: VampireSampler::new(),
+            latest_vampires: VampireReport::default(),
+            vampires_warming_up: false,
             shared_snapshot: Arc::new(Mutex::new(initial)),
         }
     }
@@ -1024,6 +1107,11 @@ impl LazyRenderState {
         self.diagnostics_sample_count.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
+    pub fn vampire_samples(&self) -> u64 {
+        self.vampire_sample_count.load(Ordering::SeqCst)
+    }
+
     /// Records a new metrics tick and returns `true` if dropdown cards must redraw.
     #[allow(dead_code)]
     pub fn on_metrics_tick(&mut self, m: SystemMetrics, config: &AppConfig) -> bool {
@@ -1054,11 +1142,27 @@ impl LazyRenderState {
         } else {
             self.last_forecast_tick = None;
         }
-        self.latest_metrics = Some(m);
-        self.needs_redraw.store(true, Ordering::SeqCst);
-
         let menu_open = self.is_menu_open();
         let hud_open = self.is_hud_open();
+
+        if config.battery_vampire_enabled {
+            let bat_mah = m.battery_details.and_then(|d| d.current_capacity_mah);
+            self.vampire_sampler.sleep_tracker.observe_tick(
+                m.battery_percent,
+                bat_mah,
+                m.is_plugged(),
+                m.sleep_stats,
+            );
+            if menu_open {
+                let ref_w = reference_power_for_vampire(&m);
+                self.latest_vampires = self.vampire_sampler.sample(5, ref_w);
+                self.vampire_sample_count.fetch_add(1, Ordering::SeqCst);
+                self.vampires_warming_up = !self.latest_vampires.ready;
+            }
+        }
+
+        self.latest_metrics = Some(m);
+        self.needs_redraw.store(true, Ordering::SeqCst);
 
         if menu_open && config.sections.show_processes {
             self.latest_processes = self.process_sampler.sample(5);
@@ -1094,6 +1198,42 @@ impl LazyRenderState {
             (menu_open, hud_open)
         } else {
             (false, false)
+        }
+    }
+
+    /// Handles toggling Battery Vampire & Wakeups Tracker ON or OFF.
+    pub fn on_battery_vampire_toggled(&mut self, enabled: bool, config: &AppConfig) {
+        self.vampire_sampler.reset_all();
+        self.latest_vampires = VampireReport::default();
+        self.vampires_warming_up = false;
+        self.needs_redraw.store(true, Ordering::SeqCst);
+
+        if enabled {
+            if let Some(ref m) = self.latest_metrics {
+                let bat_mah = m.battery_details.and_then(|d| d.current_capacity_mah);
+                self.vampire_sampler.sleep_tracker.observe_tick(
+                    m.battery_percent,
+                    bat_mah,
+                    m.is_plugged(),
+                    m.sleep_stats,
+                );
+                if self.is_menu_open() {
+                    let ref_w = reference_power_for_vampire(m);
+                    self.latest_vampires = self.vampire_sampler.sample(5, ref_w);
+                    self.vampire_sample_count.fetch_add(1, Ordering::SeqCst);
+                    self.vampires_warming_up = !self.latest_vampires.ready;
+                }
+            }
+            if self.is_menu_open() {
+                self.sync_snapshot_now(config, true, self.is_hud_open());
+            }
+        } else {
+            let mut guard = match self.shared_snapshot.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.visibility.show_battery_vampire = false;
+            guard.vampire = BatteryVampireSnapshot::default();
         }
     }
 
@@ -1151,6 +1291,24 @@ impl LazyRenderState {
         sync_dashboard_processes(&mut snap, &self.latest_processes, self.processes_warming_up);
         sync_dashboard_forecast(&mut snap, &self.forecast_engine, config.forecast_enabled);
         sync_dashboard_diagnostics(&mut snap, &self.diagnostics_engine, config.silicon_die_enabled);
+        if config.battery_vampire_enabled {
+            if self.latest_vampires.ready {
+                sync_dashboard_vampire(&mut snap, &self.latest_vampires, true);
+            } else {
+                let ref_w = self
+                    .latest_metrics
+                    .as_ref()
+                    .map(reference_power_for_vampire)
+                    .unwrap_or(8.0);
+                let mut vs = VampireSampler::new();
+                vs.sleep_tracker.last_session = self.vampire_sampler.sleep_tracker.last_session.clone();
+                vs.sleep_tracker.latest_pmset = self.vampire_sampler.sleep_tracker.latest_pmset;
+                let report = vs.sample_blocking(200, 5, ref_w);
+                sync_dashboard_vampire(&mut snap, &report, true);
+            }
+        } else {
+            sync_dashboard_vampire(&mut snap, &VampireReport::default(), false);
+        }
         snap
     }
 
@@ -1187,7 +1345,7 @@ impl LazyRenderState {
     }
 
     /// Called when `NSMenuDelegate::menuWillOpen:` fires.
-    /// Marks menu open, takes an immediate process snapshot if enabled, and pushes `DashboardSnapshot`.
+    /// Marks menu open, takes an immediate process/vampire snapshot if enabled, and pushes `DashboardSnapshot`.
     pub fn on_menu_will_open(&mut self, config: &AppConfig) -> bool {
         self.menu_is_open.store(true, Ordering::SeqCst);
         let sampled_procs = if config.sections.show_processes {
@@ -1200,9 +1358,25 @@ impl LazyRenderState {
             false
         };
 
+        let sampled_vamp = if config.battery_vampire_enabled {
+            let ref_w = self
+                .latest_metrics
+                .as_ref()
+                .map(reference_power_for_vampire)
+                .unwrap_or(8.0);
+            self.latest_vampires = self.vampire_sampler.sample(5, ref_w);
+            self.vampire_sample_count.fetch_add(1, Ordering::SeqCst);
+            self.vampires_warming_up = !self.latest_vampires.ready;
+            true
+        } else {
+            self.vampires_warming_up = false;
+            false
+        };
+
         if self.needs_redraw.load(Ordering::SeqCst)
             || self.dropdown_redraws() == 0
             || sampled_procs
+            || sampled_vamp
         {
             self.sync_snapshot_now(config, true, false);
             true
@@ -1211,24 +1385,40 @@ impl LazyRenderState {
         }
     }
 
-    /// Runs the quick 250ms post-open CPU delta sample ONLY if the menu is still open.
+    /// Runs the quick 250ms post-open delta sample ONLY if the menu is still open.
     pub fn on_process_warmup_sample(&mut self, config: &AppConfig) -> bool {
-        if !self.is_menu_open() || !config.sections.show_processes {
+        if !self.is_menu_open()
+            || (!config.sections.show_processes && !config.battery_vampire_enabled)
+        {
             return false;
         }
-        self.latest_processes = self.process_sampler.sample(5);
-        self.process_sample_count.fetch_add(1, Ordering::SeqCst);
-        self.processes_warming_up = false;
+        if config.sections.show_processes {
+            self.latest_processes = self.process_sampler.sample(5);
+            self.process_sample_count.fetch_add(1, Ordering::SeqCst);
+            self.processes_warming_up = false;
+        }
+        if config.battery_vampire_enabled {
+            let ref_w = self
+                .latest_metrics
+                .as_ref()
+                .map(reference_power_for_vampire)
+                .unwrap_or(8.0);
+            self.latest_vampires = self.vampire_sampler.sample(5, ref_w);
+            self.vampire_sample_count.fetch_add(1, Ordering::SeqCst);
+            self.vampires_warming_up = false;
+        }
         self.sync_snapshot_now(config, true, self.is_hud_open());
         true
     }
 
     /// Called when `NSMenuDelegate::menuDidClose:` fires.
-    /// Clears tracked process CPU history for zero idle memory/CPU overhead.
+    /// Clears tracked process CPU/rusage history for zero idle memory/CPU overhead.
     pub fn on_menu_did_close(&mut self) {
         self.menu_is_open.store(false, Ordering::SeqCst);
         self.process_sampler.clear();
         self.processes_warming_up = false;
+        self.vampire_sampler.clear_process_history();
+        self.vampires_warming_up = false;
     }
 
     /// Updates HUD open state and syncs snapshot immediately when shown.
@@ -1249,6 +1439,16 @@ impl LazyRenderState {
             self.latest_processes = self.process_sampler.sample(5);
             self.process_sample_count.fetch_add(1, Ordering::SeqCst);
             self.processes_warming_up = !self.latest_processes.cpu_ready;
+        }
+        if menu_open && config.battery_vampire_enabled && self.vampire_sampler.is_cold() {
+            let ref_w = self
+                .latest_metrics
+                .as_ref()
+                .map(reference_power_for_vampire)
+                .unwrap_or(8.0);
+            self.latest_vampires = self.vampire_sampler.sample(5, ref_w);
+            self.vampire_sample_count.fetch_add(1, Ordering::SeqCst);
+            self.vampires_warming_up = !self.latest_vampires.ready;
         }
 
         if menu_open || hud_open {
@@ -1277,6 +1477,7 @@ impl LazyRenderState {
         if count_dropdown {
             sync_dashboard_forecast(&mut guard, &self.forecast_engine, config.forecast_enabled);
             sync_dashboard_diagnostics(&mut guard, &self.diagnostics_engine, config.silicon_die_enabled);
+            sync_dashboard_vampire(&mut guard, &self.latest_vampires, config.battery_vampire_enabled);
             self.needs_redraw.store(false, Ordering::SeqCst);
             self.dropdown_redraw_count.fetch_add(1, Ordering::SeqCst);
         } else {
@@ -1285,6 +1486,9 @@ impl LazyRenderState {
             }
             if !config.silicon_die_enabled {
                 guard.diagnostics = DiagnosticsSnapshot::default();
+            }
+            if !config.battery_vampire_enabled {
+                guard.vampire = BatteryVampireSnapshot::default();
             }
         }
         if count_hud {
@@ -1317,6 +1521,7 @@ pub struct TrayUi {
     pub item_toggle_hud: Id,
     pub item_toggle_forecast: Id,
     pub item_toggle_silicon_die: Id,
+    pub item_toggle_battery_vampire: Id,
     pub item_launch_at_login: Id,
 
     // Display Style items
@@ -1476,6 +1681,12 @@ impl TrayUi {
                 handler,
                 "🔬 Silicon Die & Radar",
                 TAG_TOGGLE_SILICON_DIE,
+            );
+            let item_toggle_battery_vampire = add_action_item(
+                menu,
+                handler,
+                "🔋 Battery Vampire & Wakeups",
+                TAG_TOGGLE_BATTERY_VAMPIRE,
             );
 
             // Floating HUD overlay panel (non-activating translucent vibrancy)
@@ -1650,6 +1861,7 @@ impl TrayUi {
                 item_toggle_hud,
                 item_toggle_forecast,
                 item_toggle_silicon_die,
+                item_toggle_battery_vampire,
                 item_launch_at_login,
 
                 item_style_compact,
@@ -1778,7 +1990,10 @@ impl TrayUi {
             let _ = self.render_state.on_menu_will_open(&self.config);
             self.update_checkmarks();
             self.refresh_visible_cards();
-            if self.render_state.processes_warming_up && self.config.sections.show_processes {
+            let need_warmup = (self.render_state.processes_warming_up
+                && self.config.sections.show_processes)
+                || (self.render_state.vampires_warming_up && self.config.battery_vampire_enabled);
+            if need_warmup {
                 std::thread::spawn(|| {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     dispatch_to_main(|| {
@@ -1855,6 +2070,24 @@ impl TrayUi {
                         let _: () = msg_send![
                             item,
                             setHidden: if self.config.silicon_die_enabled { NO } else { YES }
+                        ];
+                    }
+                }
+            }
+        }
+        if tag == TAG_TOGGLE_BATTERY_VAMPIRE {
+            self.render_state
+                .on_battery_vampire_toggled(self.config.battery_vampire_enabled, &self.config);
+            if self.render_state.is_menu_open() {
+                need_refresh_cards = true;
+            } else {
+                let idx = CardKind::BatteryVampire.as_tag() as usize;
+                let item = self.card_items[idx];
+                if !item.is_null() {
+                    unsafe {
+                        let _: () = msg_send![
+                            item,
+                            setHidden: if self.config.battery_vampire_enabled { NO } else { YES }
                         ];
                     }
                 }
@@ -2007,10 +2240,14 @@ impl TrayUi {
             );
             set_check(self.item_high_contrast, self.config.high_contrast_borders);
 
-            // HUD, Forecast, Silicon Die & Launch at login checkmarks
+            // HUD, Forecast, Silicon Die, Battery Vampire & Launch at login checkmarks
             set_check(self.item_toggle_hud, self.config.hud.enabled);
             set_check(self.item_toggle_forecast, self.config.forecast_enabled);
             set_check(self.item_toggle_silicon_die, self.config.silicon_die_enabled);
+            set_check(
+                self.item_toggle_battery_vampire,
+                self.config.battery_vampire_enabled,
+            );
 
             // Temperature unit checkmarks
             set_check(self.item_temp_celsius, self.config.temp_unit == TempUnit::Celsius);
@@ -2430,6 +2667,11 @@ mod tests {
             battery_charging: Some(true),
             battery_plugged: Some(true),
             battery_details: None,
+            sleep_stats: Some(crate::vampire::PmsetSleepStats {
+                sleep_count: 18,
+                dark_wake_count: 11,
+                user_wake_count: 7,
+            }),
             ram_used_bytes: 9 * 1024 * 1024 * 1024,
             ram_total_bytes: 16 * 1024 * 1024 * 1024,
             swap_used_bytes: 128 * 1024 * 1024,
@@ -2602,6 +2844,7 @@ mod tests {
             TAG_TOGGLE_FORECAST,
             TAG_EXPORT_REPORT,
             TAG_TOGGLE_SILICON_DIE,
+            TAG_TOGGLE_BATTERY_VAMPIRE,
             TAG_MB_MINI_GRAPH,
             TAG_MB_TEMP,
             TAG_MB_CPU_LOAD,
@@ -2704,6 +2947,13 @@ mod tests {
         assert!(apply_config_action(&mut cfg, TAG_TOGGLE_SILICON_DIE));
         assert!(cfg.silicon_die_enabled);
 
+        // Battery Vampire & Wakeups toggle (defaults to true)
+        assert!(cfg.battery_vampire_enabled);
+        assert!(apply_config_action(&mut cfg, TAG_TOGGLE_BATTERY_VAMPIRE));
+        assert!(!cfg.battery_vampire_enabled);
+        assert!(apply_config_action(&mut cfg, TAG_TOGGLE_BATTERY_VAMPIRE));
+        assert!(cfg.battery_vampire_enabled);
+
         // Unknown tag ignored
         assert!(!apply_config_action(&mut cfg, 9999));
     }
@@ -2737,17 +2987,20 @@ mod tests {
         assert!(snap.visibility.show_charts);
         assert!(snap.visibility.show_forecast);
         assert!(snap.visibility.show_silicon_die);
+        assert!(snap.visibility.show_battery_vampire);
         assert!(snap.high_contrast_borders);
         assert_eq!(snap.theme_style, graphics::ThemeStyle::Default);
         cfg.high_contrast_borders = false;
         cfg.theme_style = crate::config::ThemeStyle::Grayscale;
         cfg.forecast_enabled = false;
         cfg.silicon_die_enabled = false;
+        cfg.battery_vampire_enabled = false;
         let snap_std = build_dashboard_snapshot(&m, &hist, &cfg);
         assert!(!snap_std.high_contrast_borders);
         assert_eq!(snap_std.theme_style, graphics::ThemeStyle::Grayscale);
         assert!(!snap_std.visibility.show_forecast);
         assert!(!snap_std.visibility.show_silicon_die);
+        assert!(!snap_std.visibility.show_battery_vampire);
         assert_eq!(snap.history.cpu_load.len(), 2);
         assert_eq!(snap.history.cpu_temp_c.len(), 2);
         assert_eq!(snap.memory.pressure_pct, Some(24));
@@ -3029,5 +3282,61 @@ mod tests {
             assert!(!state.on_metrics_tick(sample_rich_metrics(), &cfg));
         }
         assert_eq!(state.diagnostics_samples(), frozen);
+    }
+
+    #[test]
+    fn test_battery_vampire_lazy_and_disabled_zero_work() {
+        let mut cfg = AppConfig::default();
+        cfg.battery_vampire_enabled = false;
+        let mut state = LazyRenderState::new(&cfg);
+
+        // 1. Disabled -> ZERO sleep tracking and ZERO process vampire sampling
+        for _ in 0..10 {
+            assert!(!state.on_metrics_tick(sample_rich_metrics(), &cfg));
+        }
+        assert_eq!(state.vampire_samples(), 0);
+        assert!(state.vampire_sampler.sleep_tracker.latest_pmset.is_none());
+
+        assert!(state.on_menu_will_open(&cfg));
+        assert_eq!(state.vampire_samples(), 0);
+        {
+            let snap = state.shared_snapshot.lock().unwrap();
+            assert!(!snap.visibility.show_battery_vampire);
+            assert!(!snap.vampire.enabled);
+        }
+        state.on_menu_did_close();
+
+        // 2. Toggle ON -> ticks update sleep tracker, ZERO proc_pid_rusage while menu closed!
+        cfg.battery_vampire_enabled = true;
+        state.on_battery_vampire_toggled(true, &cfg);
+        for _ in 0..5 {
+            assert!(!state.on_metrics_tick(sample_rich_metrics(), &cfg));
+        }
+        assert_eq!(
+            state.vampire_samples(),
+            0,
+            "vampire per-process sampling must remain lazy while menu is closed"
+        );
+        assert_eq!(
+            state.vampire_sampler.sleep_tracker.latest_pmset,
+            Some(crate::vampire::PmsetSleepStats {
+                sleep_count: 18,
+                dark_wake_count: 11,
+                user_wake_count: 7,
+            })
+        );
+
+        // 3. Open menu -> samples lazily; close -> clears PID history cleanly
+        assert!(state.on_menu_will_open(&cfg));
+        assert_eq!(state.vampire_samples(), 1);
+        assert!(!state.vampire_sampler.is_cold());
+        {
+            let snap = state.shared_snapshot.lock().unwrap();
+            assert!(snap.visibility.show_battery_vampire);
+            assert!(snap.vampire.enabled);
+            assert_eq!(snap.vampire.dark_wake_count, Some(11));
+        }
+        state.on_menu_did_close();
+        assert!(state.vampire_sampler.is_cold());
     }
 }

@@ -33,11 +33,13 @@ pub use menubar::{
     MENUBAR_WIDGET_W,
 };
 pub use model::{
-    format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
-    ActivitySnapshot, AnomalyBadgeSnapshot, BatteryHealthSnapshot, CardKind, CoreSample,
-    DashboardSnapshot, DiagnosticsSnapshot, FanSample, ForecastMetricSummary, ForecastSnapshot,
-    ForecastTimelineSeries, HistorySeries, MemorySnapshot, ProcessSample, RenderVisibility,
-    SensorSample, TempScale, ThemeStyle,
+    format_mem_short, format_minutes_short, format_rate_compact, format_sleep_duration_compact,
+    format_swap_mb, format_uptime, format_wakeups_compact, format_watts_compact,
+    ActivitySnapshot, AnomalyBadgeSnapshot, BatteryHealthSnapshot, BatteryVampireSnapshot,
+    CardKind, CoreSample, DashboardSnapshot, DiagnosticsSnapshot, FanSample,
+    ForecastMetricSummary, ForecastSnapshot, ForecastTimelineSeries, HistorySeries, MemorySnapshot,
+    ProcessSample, RenderVisibility, SensorSample, SleepBlockerSnapshot, SleepDrainSnapshot,
+    TempScale, ThemeStyle, VampireProcessSnapshot,
 };
 pub use objc_helpers::{
     ns_font, ns_string_auto, with_autorelease_pool, Id, LineStyle, NSPoint, NSRect, NSSize,
@@ -554,13 +556,15 @@ mod tests {
 
     #[test]
     fn test_forecast_card_visibility_and_dynamic_height() {
-        assert_eq!(CardKind::COUNT, 8);
+        assert_eq!(CardKind::COUNT, 9);
         assert_eq!(CardKind::ALL.len(), CardKind::COUNT);
         assert_eq!(CardKind::Forecast.as_tag(), 6);
         assert_eq!(CardKind::SiliconDie.as_tag(), 7);
+        assert_eq!(CardKind::BatteryVampire.as_tag(), 8);
         assert_eq!(CardKind::from_tag(6), Some(CardKind::Forecast));
         assert_eq!(CardKind::from_tag(7), Some(CardKind::SiliconDie));
-        assert_eq!(CardKind::from_tag(8), None);
+        assert_eq!(CardKind::from_tag(8), Some(CardKind::BatteryVampire));
+        assert_eq!(CardKind::from_tag(9), None);
 
         // Default visibility keeps Forecast card disabled so default previews stay unchanged
         let default_snap = DashboardSnapshot::sample_apple_m4();
@@ -704,6 +708,62 @@ mod tests {
         let png_magic = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         for p in [&dark, &light, &gray] {
             let bytes = std::fs::read(p).expect("read die preview PNG");
+            assert!(bytes.starts_with(&png_magic));
+            assert!(bytes.len() > 10_000);
+        }
+    }
+
+    #[test]
+    fn test_battery_vampire_card_visibility_height_and_previews() {
+        let mut snap = DashboardSnapshot::sample_apple_m4();
+        assert!(!snap.visibility.show_battery_vampire);
+        assert_eq!(card_height(CardKind::BatteryVampire, &snap), 0.0);
+
+        snap = DashboardSnapshot::sample_apple_m4_experimental();
+        assert!(snap.visibility.show_battery_vampire);
+        assert!(CardKind::BatteryVampire.is_visible(snap.visibility));
+        let full_h = card_height(CardKind::BatteryVampire, &snap);
+        assert!(full_h > 140.0, "expected full vampire card height > 140, got {full_h}");
+
+        let mut single = snap.clone();
+        single.vampire.top_vampires.truncate(1);
+        let one_row_h = card_height(CardKind::BatteryVampire, &single);
+        assert!(one_row_h < full_h && one_row_h > 80.0);
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(snap.clone()));
+        with_autorelease_pool(|| unsafe {
+            let view = create_card_view(CardKind::BatteryVampire, std::sync::Arc::clone(&shared));
+            assert!(!view.is_null());
+            let initial: NSRect = msg_send![view, frame];
+            assert!((initial.size.height - full_h).abs() < 0.5);
+
+            *shared.lock().unwrap() = single.clone();
+            update_card_frame(view, &single);
+            invalidate_card_view(view);
+            let updated: NSRect = msg_send![view, frame];
+            assert!((updated.size.height - one_row_h).abs() < 0.5);
+        });
+
+        let out_dir = std::env::var("MACMON_PREVIEW_OUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("macmon_v2_graphics_previews"));
+        let dark = out_dir.join("experimental_vamp_dark.png");
+        let light = out_dir.join("experimental_vamp_light.png");
+        let mut snap_gray = snap.clone();
+        snap_gray.theme_style = ThemeStyle::Grayscale;
+        let gray_dark = out_dir.join("experimental_vamp_gray_dark.png");
+        let gray_light = out_dir.join("experimental_vamp_gray_light.png");
+
+        render_dashboard_preview_png(&snap, true, &dark).expect("Vampire Dark preview");
+        render_dashboard_preview_png(&snap, false, &light).expect("Vampire Light preview");
+        render_dashboard_preview_png(&snap_gray, true, &gray_dark)
+            .expect("Vampire Grayscale Dark preview");
+        render_dashboard_preview_png(&snap_gray, false, &gray_light)
+            .expect("Vampire Grayscale Light preview");
+
+        let png_magic = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        for p in [&dark, &light, &gray_dark, &gray_light] {
+            let bytes = std::fs::read(p).expect("read vampire preview PNG");
             assert!(bytes.starts_with(&png_magic));
             assert!(bytes.len() > 10_000);
         }

@@ -12,13 +12,15 @@ use super::layout::{
     CARD_PAD_X, CARD_PAD_Y, CARD_WIDTH, CONTENT_X, CPU_CHART_BOX_H, CPU_FALLBACK_BAR_H,
     CPU_PER_CORE_HEADER_H, DIE_DIAG_H, DIE_PACKAGE_H, FORECAST_CHART_BOX_H, FORECAST_FOOTER_H,
     FORECAST_TILES_H, FORECAST_XAXIS_H, LEGEND_ROW_H, MAX_DISPLAYED_PROCESSES,
-    MAX_DISPLAYED_SENSORS, MEM_BAR_H, MEM_CHART_BOX_H, MEM_LEGEND_H, MEM_SWAP_ROW_H,
-    PROCESS_ROW_GAP, PROCESS_ROW_H, PROCESS_SUBHEADER_H, SECTION_HEADER_H, SENSOR_FALLBACK_H,
-    SENSOR_ROW_GAP, SENSOR_ROW_H, THERMAL_CHART_BOX_H,
+    MAX_DISPLAYED_SENSORS, MAX_DISPLAYED_VAMPIRES, MEM_BAR_H, MEM_CHART_BOX_H, MEM_LEGEND_H,
+    MEM_SWAP_ROW_H, PROCESS_ROW_GAP, PROCESS_ROW_H, PROCESS_SUBHEADER_H, SECTION_HEADER_H,
+    SENSOR_FALLBACK_H, SENSOR_ROW_GAP, SENSOR_ROW_H, THERMAL_CHART_BOX_H, VAMPIRE_ROW_GAP,
+    VAMPIRE_ROW_H, VAMPIRE_SLEEP_H, VAMPIRE_SUBHEADER_H,
 };
 use super::model::{
-    format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
-    CardKind, DashboardSnapshot, ForecastTimelineSeries, ThemeStyle,
+    format_mem_short, format_minutes_short, format_rate_compact, format_sleep_duration_compact,
+    format_swap_mb, format_uptime, format_wakeups_compact, format_watts_compact, CardKind,
+    DashboardSnapshot, ForecastTimelineSeries, ThemeStyle,
 };
 use super::objc_helpers::{
     clip_rounded_rect, draw_area_series, draw_area_series_styled, draw_circle_dot, draw_line,
@@ -247,6 +249,7 @@ pub(crate) unsafe fn draw_card(
             CardKind::Processes => draw_processes_card(s, wl, view_h, c),
             CardKind::Forecast => draw_forecast_card(s, wl, view_h, c),
             CardKind::SiliconDie => draw_silicon_die_card(s, wl, view_h, c),
+            CardKind::BatteryVampire => draw_battery_vampire_card(s, wl, view_h, c),
         }
     }
 }
@@ -3107,6 +3110,370 @@ unsafe fn draw_silicon_die_card(
             draw_text(
                 "Radar Nominal • Z-score monitoring",
                 Rect::new(diag_rect.x + 15.0, row2_y, diag_rect.w - cnt_w - 24.0, 12.0),
+                ns_font(8.0, FONT_WEIGHT_REGULAR, false),
+                c.secondary_label,
+                TextAlign::Left,
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Card 9 — Battery Vampire, Wakeups & Overnight Sleep Drain Tracker
+// ============================================================================
+
+unsafe fn draw_battery_vampire_card(
+    s: &DashboardSnapshot,
+    wl: CardWidthLayout,
+    view_h: f64,
+    c: &ThemeColors,
+) {
+    unsafe {
+        draw_card_surface(wl, view_h, c);
+
+        let mut y = CARD_OUTER_Y + CARD_PAD_Y;
+        let header_font = ns_font(9.5, FONT_WEIGHT_BOLD, false);
+        let pill_font = ns_font(8.5, FONT_WEIGHT_SEMIBOLD, true);
+
+        draw_text(
+            "BATTERY VAMPIRES",
+            Rect::new(CONTENT_X, y + 0.5, 130.0, SECTION_HEADER_H),
+            header_font,
+            c.secondary_label,
+            TextAlign::Left,
+        );
+
+        let (pwr_txt, pwr_col) = if s.activity.battery_percent.is_some() {
+            let bd = s.activity.battery_details;
+            let net = bd.and_then(|d| d.net_power_w);
+            if s.activity.battery_charging {
+                let label = match net {
+                    Some(w) if w > 0.1 => format!("+{:.1}W Chg", w),
+                    _ => "Charging".to_string(),
+                };
+                (label, c.green)
+            } else if !s.activity.battery_plugged {
+                let w_val = net
+                    .map(|w| w.abs())
+                    .filter(|&w| w > 0.1)
+                    .unwrap_or_else(|| s.activity.sys_power_w.max(s.activity.soc_power_w));
+                let rem = bd.and_then(|d| d.time_to_empty_mins).map(format_minutes_short);
+                let label = match (w_val > 0.05, rem) {
+                    (true, Some(r)) => format!("-{:.1}W • {}", w_val, r),
+                    (true, None) => format!("-{:.1}W • Batt", w_val),
+                    (false, Some(r)) => format!("Batt • {}", r),
+                    (false, None) => "On Battery".to_string(),
+                };
+                (label, c.orange)
+            } else {
+                (format!("AC • {:.1}W", s.activity.soc_power_w), c.teal)
+            }
+        } else {
+            (format!("AC • {:.1}W", s.activity.soc_power_w), c.teal)
+        };
+
+        let pwr_w = draw_pill_badge_right(
+            &pwr_txt,
+            wl.content_right,
+            y - 0.75,
+            15.5,
+            pill_font,
+            ThemeColors::with_alpha(pwr_col, 0.14),
+            c.accent_border(pwr_col),
+            c.pill_border_w,
+            c.label,
+            Some(pwr_col),
+        );
+
+        let total_wk = s.vampire.total_pkg_wakeups_per_sec;
+        let (wk_txt, wk_col) = if !s.vampire.ready && s.vampire.top_vampires.is_empty() {
+            ("Sampling…".to_string(), c.tertiary_label)
+        } else {
+            let col = if total_wk >= 250.0 {
+                c.red
+            } else if total_wk >= 100.0 {
+                c.amber
+            } else {
+                c.blue
+            };
+            (format!("{} wk/s", total_wk.round().max(0.0) as u32), col)
+        };
+        let _ = draw_pill_badge_right(
+            &wk_txt,
+            wl.content_right - pwr_w - 5.0,
+            y - 0.75,
+            15.5,
+            pill_font,
+            ThemeColors::with_alpha(wk_col, 0.13),
+            c.accent_border(wk_col),
+            c.pill_border_w,
+            c.label,
+            None,
+        );
+
+        y += SECTION_HEADER_H + 6.0;
+
+        // 1. Subheader columns
+        let sub_font = ns_font(7.0, FONT_WEIGHT_BOLD, false);
+        let imp_w = 40.0;
+        let wk_w = 44.0;
+        let est_w = 42.0;
+        let est_x = wl.content_right - est_w;
+        let wk_x = est_x - wk_w - 2.0;
+        let imp_x = wk_x - imp_w - 2.0;
+        let name_w = (imp_x - CONTENT_X - 4.0).max(90.0);
+
+        draw_text(
+            "PROCESS",
+            Rect::new(CONTENT_X, y, name_w, VAMPIRE_SUBHEADER_H),
+            sub_font,
+            c.tertiary_label,
+            TextAlign::Left,
+        );
+        draw_text(
+            "IMPACT",
+            Rect::new(imp_x, y, imp_w, VAMPIRE_SUBHEADER_H),
+            sub_font,
+            c.tertiary_label,
+            TextAlign::Right,
+        );
+        draw_text(
+            "WAKEUPS",
+            Rect::new(wk_x, y, wk_w, VAMPIRE_SUBHEADER_H),
+            sub_font,
+            c.tertiary_label,
+            TextAlign::Right,
+        );
+        draw_text(
+            "EST PWR",
+            Rect::new(est_x, y, est_w, VAMPIRE_SUBHEADER_H),
+            sub_font,
+            c.tertiary_label,
+            TextAlign::Right,
+        );
+
+        y += VAMPIRE_SUBHEADER_H + 3.0;
+
+        // 2. Top-5 Battery Vampires Rows
+        let name_font = ns_font(8.8, FONT_WEIGHT_MEDIUM, false);
+        let val_font = ns_font(8.3, FONT_WEIGHT_SEMIBOLD, true);
+        let vamp_count = s.vampire.top_vampires.len().min(MAX_DISPLAYED_VAMPIRES);
+
+        if vamp_count == 0 {
+            let msg = if s.vampire.ready {
+                "No significant background battery drainers"
+            } else {
+                "Measuring Energy Impact & package wakeups…"
+            };
+            draw_text(
+                msg,
+                Rect::new(CONTENT_X + 2.0, y + 2.0, wl.content_w - 4.0, VAMPIRE_ROW_H),
+                name_font,
+                c.tertiary_label,
+                TextAlign::Left,
+            );
+            y += VAMPIRE_ROW_H;
+        } else {
+            let max_imp = s
+                .vampire
+                .top_vampires
+                .iter()
+                .take(vamp_count)
+                .map(|v| v.energy_impact)
+                .fold(35.0_f32, f32::max)
+                .max(1.0);
+
+            for (i, v) in s
+                .vampire
+                .top_vampires
+                .iter()
+                .take(vamp_count)
+                .enumerate()
+            {
+                let ry = y + i as f64 * (VAMPIRE_ROW_H + VAMPIRE_ROW_GAP);
+                let ratio = (v.energy_impact / max_imp).clamp(0.06, 1.0) as f64;
+                let bar_col = match v.severity {
+                    2 => c.red,
+                    1 => c.orange,
+                    _ => c.blue,
+                };
+                let bar_rect = Rect::new(CONTENT_X, ry, wl.content_w * ratio, VAMPIRE_ROW_H);
+                if c.high_contrast {
+                    fill_and_stroke_rounded_rect(
+                        bar_rect,
+                        3.5,
+                        ThemeColors::with_alpha(bar_col, 0.16),
+                        ThemeColors::with_alpha(bar_col, 0.42),
+                        0.6,
+                    );
+                } else {
+                    fill_rounded_rect(
+                        bar_rect,
+                        3.5,
+                        ThemeColors::with_alpha(bar_col, 0.15),
+                    );
+                }
+
+                draw_circle_dot(CONTENT_X + 6.5, ry + VAMPIRE_ROW_H * 0.5, 2.2, bar_col);
+                let display_name = if v.preventing_sleep {
+                    format!("{} [Sleep]", v.name)
+                } else {
+                    v.name.clone()
+                };
+                draw_text(
+                    &display_name,
+                    Rect::new(CONTENT_X + 12.0, ry + 2.2, (name_w - 12.0).max(60.0), 12.0),
+                    name_font,
+                    c.label,
+                    TextAlign::Left,
+                );
+                draw_text(
+                    &format!("{:.1}", v.energy_impact.max(0.0)),
+                    Rect::new(imp_x, ry + 2.2, imp_w, 12.0),
+                    val_font,
+                    c.secondary_label,
+                    TextAlign::Right,
+                );
+                draw_text(
+                    &format_wakeups_compact(v.pkg_wakeups_per_sec),
+                    Rect::new(wk_x, ry + 2.2, wk_w, 12.0),
+                    val_font,
+                    c.secondary_label,
+                    TextAlign::Right,
+                );
+                draw_text(
+                    &format_watts_compact(v.est_watts),
+                    Rect::new(est_x, ry + 2.2, est_w - 3.0, 12.0),
+                    val_font,
+                    c.label,
+                    TextAlign::Right,
+                );
+            }
+            let rows_h = vamp_count as f64 * VAMPIRE_ROW_H
+                + (vamp_count.saturating_sub(1) as f64) * VAMPIRE_ROW_GAP;
+            y += rows_h;
+        }
+
+        y += 6.0;
+
+        // 3. Sleep Blockers & Overnight Sleep Drain Strip
+        let sleep_rect = Rect::new(CONTENT_X, y, wl.content_w, VAMPIRE_SLEEP_H);
+        fill_and_stroke_rounded_rect(sleep_rect, 5.0, c.chart_bg, c.sub_border, c.sub_border_w);
+
+        let row1_y = sleep_rect.y + 4.0;
+        let blk_cnt = s.vampire.sleep_blockers.len();
+        let blk_cnt_str = if blk_cnt == 1 {
+            "1 blocker".to_string()
+        } else {
+            format!("{} blockers", blk_cnt)
+        };
+        let blk_cnt_w = 58.0;
+        draw_text(
+            &blk_cnt_str,
+            Rect::new(sleep_rect.right() - blk_cnt_w - 6.0, row1_y, blk_cnt_w, 12.0),
+            ns_font(7.8, FONT_WEIGHT_SEMIBOLD, true),
+            if blk_cnt > 0 { c.label } else { c.tertiary_label },
+            TextAlign::Right,
+        );
+
+        if blk_cnt > 0 {
+            let names: Vec<String> = s
+                .vampire
+                .sleep_blockers
+                .iter()
+                .take(2)
+                .map(|b| format!("{} ({})", b.name, b.scope))
+                .collect();
+            let extra = if blk_cnt > 2 {
+                format!(" +{}", blk_cnt - 2)
+            } else {
+                String::new()
+            };
+            let dot_col = if s.vampire.sleep_blockers.iter().any(|b| b.scope.contains("Display")) {
+                c.red
+            } else {
+                c.orange
+            };
+            draw_circle_dot(sleep_rect.x + 9.0, row1_y + 6.0, 2.2, dot_col);
+            draw_text(
+                &format!("Blocking: {}{}", names.join(", "), extra),
+                Rect::new(
+                    sleep_rect.x + 15.0,
+                    row1_y,
+                    sleep_rect.w - blk_cnt_w - 24.0,
+                    12.0,
+                ),
+                ns_font(8.0, FONT_WEIGHT_MEDIUM, true),
+                c.label,
+                TextAlign::Left,
+            );
+        } else {
+            draw_circle_dot(sleep_rect.x + 9.0, row1_y + 6.0, 2.2, c.green);
+            draw_text(
+                "Sleep Allowed • No display/system assertions",
+                Rect::new(
+                    sleep_rect.x + 15.0,
+                    row1_y,
+                    sleep_rect.w - blk_cnt_w - 24.0,
+                    12.0,
+                ),
+                ns_font(8.0, FONT_WEIGHT_REGULAR, false),
+                c.secondary_label,
+                TextAlign::Left,
+            );
+        }
+
+        // Row 2: Overnight Sleep Drain & DarkWakes
+        let row2_y = sleep_rect.y + 19.5;
+        let dw_w = 78.0;
+        let dw_txt = match (s.vampire.dark_wake_count, s.vampire.sleep_count) {
+            (Some(dw), Some(sc)) => match s.vampire.last_sleep.as_ref().and_then(|ls| ls.dark_wakes_delta) {
+                Some(d) if d > 0 => format!("+{} DW ({} tot)", d, dw),
+                _ => format!("DW {} • S {}", dw, sc),
+            },
+            _ => "No wake stats".to_string(),
+        };
+        draw_text(
+            &dw_txt,
+            Rect::new(sleep_rect.right() - dw_w - 6.0, row2_y, dw_w, 12.0),
+            ns_font(7.8, FONT_WEIGHT_MEDIUM, true),
+            c.secondary_label,
+            TextAlign::Right,
+        );
+
+        if let Some(ref ls) = s.vampire.last_sleep {
+            let dur = format_sleep_duration_compact(ls.duration_secs);
+            let sleep_str = match (ls.drain_pct, ls.drain_pct_per_hr) {
+                (Some(dp), Some(rate)) => {
+                    format!("Sleep {} • -{}% ({:.1}%/h) • {}", dur, dp, rate, ls.wake_reason)
+                }
+                (Some(dp), None) => format!("Sleep {} • -{}% • {}", dur, dp, ls.wake_reason),
+                _ => format!("Last Sleep {} • {}", dur, ls.wake_reason),
+            };
+            let dot_col = if ls.high_sleep_drain { c.orange } else { c.teal };
+            draw_circle_dot(sleep_rect.x + 9.0, row2_y + 6.0, 2.2, dot_col);
+            draw_text(
+                &sleep_str,
+                Rect::new(
+                    sleep_rect.x + 15.0,
+                    row2_y,
+                    sleep_rect.w - dw_w - 24.0,
+                    12.0,
+                ),
+                ns_font(8.0, FONT_WEIGHT_MEDIUM, true),
+                c.label,
+                TextAlign::Left,
+            );
+        } else {
+            draw_circle_dot(sleep_rect.x + 9.0, row2_y + 6.0, 2.2, c.teal);
+            draw_text(
+                "Sleep Drain Tracker • Ready for next sleep cycle",
+                Rect::new(
+                    sleep_rect.x + 15.0,
+                    row2_y,
+                    sleep_rect.w - dw_w - 24.0,
+                    12.0,
+                ),
                 ns_font(8.0, FONT_WEIGHT_REGULAR, false),
                 c.secondary_label,
                 TextAlign::Left,

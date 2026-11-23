@@ -153,6 +153,8 @@ pub struct AppConfig {
     pub forecast_enabled: bool,
     #[serde(default = "default_true")]
     pub silicon_die_enabled: bool,
+    #[serde(default = "default_true")]
+    pub battery_vampire_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -168,6 +170,7 @@ impl Default for AppConfig {
             theme_style: ThemeStyle::Default,
             forecast_enabled: true,
             silicon_die_enabled: true,
+            battery_vampire_enabled: true,
         }
     }
 }
@@ -234,6 +237,7 @@ mod tests {
         assert_eq!(cfg.theme_style, ThemeStyle::Default);
         assert!(cfg.forecast_enabled);
         assert!(cfg.silicon_die_enabled);
+        assert!(cfg.battery_vampire_enabled);
     }
 
     #[test]
@@ -242,6 +246,7 @@ mod tests {
         assert_eq!(empty, AppConfig::default());
         assert!(empty.forecast_enabled);
         assert!(empty.silicon_die_enabled);
+        assert!(empty.battery_vampire_enabled);
 
         let partial = r#"{
             "style": "Detailed",
@@ -276,6 +281,7 @@ mod tests {
         assert_eq!(cfg.theme_style, ThemeStyle::Default);
         assert!(cfg.forecast_enabled);
         assert!(cfg.silicon_die_enabled);
+        assert!(cfg.battery_vampire_enabled);
     }
 
     #[test]
@@ -307,6 +313,7 @@ mod tests {
         assert_eq!(cfg.theme_style, ThemeStyle::Default);
         assert!(cfg.forecast_enabled);
         assert!(cfg.silicon_die_enabled);
+        assert!(cfg.battery_vampire_enabled);
     }
 
     #[test]
@@ -340,6 +347,7 @@ mod tests {
             theme_style: ThemeStyle::Grayscale,
             forecast_enabled: false,
             silicon_die_enabled: false,
+            battery_vampire_enabled: false,
         };
 
         let json = serde_json::to_string_pretty(&original).expect("serialize config");
@@ -351,6 +359,7 @@ mod tests {
         assert_eq!(parsed.theme_style, ThemeStyle::Grayscale);
         assert!(!parsed.forecast_enabled);
         assert!(!parsed.silicon_die_enabled);
+        assert!(!parsed.battery_vampire_enabled);
     }
 
     #[test]

@@ -517,6 +517,13 @@ pub const FORECAST_FOOTER_H: f64 = 13.0;
 pub const DIE_PACKAGE_H: f64 = 122.0;
 pub const DIE_DIAG_H: f64 = 34.0;
 
+// Battery Vampire, Wakeups & Sleep Drain card internal geometry
+pub const VAMPIRE_SUBHEADER_H: f64 = 11.0;
+pub const VAMPIRE_ROW_H: f64 = 16.5;
+pub const VAMPIRE_ROW_GAP: f64 = 2.5;
+pub const VAMPIRE_SLEEP_H: f64 = 36.0;
+pub const MAX_DISPLAYED_VAMPIRES: usize = 5;
+
 /// Returns whether the Forecast card should render the secondary CPU Temp comparison chart.
 pub fn has_forecast_temp_chart(snapshot: &DashboardSnapshot) -> bool {
     snapshot.forecast.cpu_temp_c.is_some()
@@ -639,6 +646,28 @@ pub fn card_height(kind: CardKind, snapshot: &DashboardSnapshot) -> f64 {
                 return 0.0;
             }
             let h = vertical_chrome + SECTION_HEADER_H + 6.0 + DIE_PACKAGE_H + 6.0 + DIE_DIAG_H;
+            h.ceil()
+        }
+
+        CardKind::BatteryVampire => {
+            if !vis.show_battery_vampire {
+                return 0.0;
+            }
+            let rows = snapshot
+                .vampire
+                .top_vampires
+                .len()
+                .clamp(1, MAX_DISPLAYED_VAMPIRES);
+            let rows_h =
+                rows as f64 * VAMPIRE_ROW_H + (rows.saturating_sub(1) as f64) * VAMPIRE_ROW_GAP;
+            let h = vertical_chrome
+                + SECTION_HEADER_H
+                + 6.0
+                + VAMPIRE_SUBHEADER_H
+                + 3.0
+                + rows_h
+                + 6.0
+                + VAMPIRE_SLEEP_H;
             h.ceil()
         }
     }

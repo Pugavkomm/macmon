@@ -57,7 +57,7 @@ unsafe extern "C" {
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
 }
 
-fn timebase_ratio() -> (u64, u64) {
+pub fn timebase_ratio() -> (u64, u64) {
     static RATIO: OnceLock<(u64, u64)> = OnceLock::new();
     *RATIO.get_or_init(|| unsafe {
         let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
@@ -148,7 +148,7 @@ fn select_top_entries(
     (by_cpu, by_ram)
 }
 
-fn resolve_process_name(pid: i32) -> String {
+pub fn resolve_process_name(pid: i32) -> String {
     if pid <= 0 {
         return "kernel_task".to_string();
     }

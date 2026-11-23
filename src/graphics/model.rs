@@ -65,6 +65,7 @@ pub struct RenderVisibility {
     pub show_processes: bool,
     pub show_forecast: bool,
     pub show_silicon_die: bool,
+    pub show_battery_vampire: bool,
 }
 
 impl Default for RenderVisibility {
@@ -78,6 +79,7 @@ impl Default for RenderVisibility {
             show_processes: true,
             show_forecast: false,
             show_silicon_die: false,
+            show_battery_vampire: false,
         }
     }
 }
@@ -272,6 +274,9 @@ pub struct DashboardSnapshot {
     // Silicon Die & Z-Score Anomaly Diagnostics
     pub diagnostics: DiagnosticsSnapshot,
 
+    // Battery Vampires, Wakeups & Sleep Drain
+    pub vampire: BatteryVampireSnapshot,
+
     // Rolling histories
     pub history: HistorySeries,
 
@@ -304,6 +309,7 @@ impl Default for DashboardSnapshot {
             processes_warming_up: false,
             forecast: ForecastSnapshot::default(),
             diagnostics: DiagnosticsSnapshot::default(),
+            vampire: BatteryVampireSnapshot::default(),
             history: HistorySeries::default(),
             visibility: RenderVisibility::default(),
             temp_scale: TempScale::Celsius,
@@ -336,7 +342,60 @@ pub struct DiagnosticsSnapshot {
     pub anomalies: Vec<AnomalyBadgeSnapshot>,
 }
 
-/// Identifies each of the 8 custom `NSView` dashboard cards.
+/// Per-process energy impact, wakeups, and estimated power draw snapshot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VampireProcessSnapshot {
+    pub pid: i32,
+    pub name: String,
+    pub energy_impact: f32,
+    pub cpu_pct: f32,
+    pub pkg_wakeups_per_sec: f32,
+    pub intr_wakeups_per_sec: f32,
+    pub disk_mb_per_sec: f32,
+    pub est_watts: f32,
+    pub preventing_sleep: bool,
+    pub tag_label: String,
+    pub severity: u8, // 0=normal, 1=moderate/wakeup, 2=heavy/blocker
+}
+
+/// Active display/system sleep assertion holding Mac awake.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SleepBlockerSnapshot {
+    pub pid: i32,
+    pub name: String,
+    pub scope: String,
+    pub reason: String,
+}
+
+/// Recorded sleep interval duration, wake trigger, DarkWakes, and battery drain.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SleepDrainSnapshot {
+    pub duration_secs: u64,
+    pub wake_reason: String,
+    pub drain_pct: Option<u8>,
+    pub drain_mah: Option<u32>,
+    pub drain_pct_per_hr: Option<f32>,
+    pub on_battery: bool,
+    pub dark_wakes_delta: Option<u32>,
+    pub high_sleep_drain: bool,
+}
+
+/// Complete Battery Vampire & Wakeups Tracker snapshot for UI card & HTML report.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatteryVampireSnapshot {
+    pub enabled: bool,
+    pub ready: bool,
+    pub total_pkg_wakeups_per_sec: f32,
+    pub total_intr_wakeups_per_sec: f32,
+    pub top_vampires: Vec<VampireProcessSnapshot>,
+    pub sleep_blockers: Vec<SleepBlockerSnapshot>,
+    pub last_sleep: Option<SleepDrainSnapshot>,
+    pub sleep_count: Option<u32>,
+    pub dark_wake_count: Option<u32>,
+    pub user_wake_count: Option<u32>,
+}
+
+/// Identifies each of the 9 custom `NSView` dashboard cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(isize)]
 pub enum CardKind {
@@ -348,10 +407,11 @@ pub enum CardKind {
     Processes = 5,
     Forecast = 6,
     SiliconDie = 7,
+    BatteryVampire = 8,
 }
 
 impl CardKind {
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 9;
 
     pub const ALL: [CardKind; Self::COUNT] = [
         CardKind::Header,
@@ -362,6 +422,7 @@ impl CardKind {
         CardKind::Processes,
         CardKind::Forecast,
         CardKind::SiliconDie,
+        CardKind::BatteryVampire,
     ];
 
     pub fn as_tag(self) -> isize {
@@ -378,6 +439,7 @@ impl CardKind {
             5 => Some(CardKind::Processes),
             6 => Some(CardKind::Forecast),
             7 => Some(CardKind::SiliconDie),
+            8 => Some(CardKind::BatteryVampire),
             _ => None,
         }
     }
@@ -391,6 +453,7 @@ impl CardKind {
             CardKind::Processes => vis.show_processes,
             CardKind::Forecast => vis.show_forecast,
             CardKind::SiliconDie => vis.show_silicon_die,
+            CardKind::BatteryVampire => vis.show_battery_vampire,
         }
     }
 }
@@ -419,6 +482,43 @@ pub fn format_minutes_short(mins: u32) -> String {
         format!("{}h {}m", h, m)
     } else {
         format!("{}m", m)
+    }
+}
+
+/// Formats sleep duration in seconds compactly (`"6h 42m"`, `"18m"`, `"45s"`).
+pub fn format_sleep_duration_compact(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
+/// Formats per-process estimated wattage compactly (`"4.2W"`, `"310mW"`, `"<0.1W"`).
+pub fn format_watts_compact(watts: f32) -> String {
+    let w = if watts.is_finite() { watts.max(0.0) } else { 0.0 };
+    if w >= 1.0 {
+        format!("{:.1}W", w)
+    } else if w >= 0.05 {
+        format!("{:.0}mW", (w * 1000.0).round())
+    } else {
+        "<0.1W".to_string()
+    }
+}
+
+/// Formats per-second wakeup counts compactly (`"1.4k/s"`, `"142/s"`).
+pub fn format_wakeups_compact(wk_per_sec: f32) -> String {
+    let w = if wk_per_sec.is_finite() {
+        wk_per_sec.max(0.0)
+    } else {
+        0.0
+    };
+    if w >= 1000.0 {
+        format!("{:.1}k/s", w / 1000.0)
+    } else {
+        format!("{:.0}/s", w.round())
     }
 }
 
@@ -621,6 +721,7 @@ impl DashboardSnapshot {
             processes_warming_up: false,
             forecast: ForecastSnapshot::default(),
             diagnostics: DiagnosticsSnapshot::default(),
+            vampire: BatteryVampireSnapshot::default(),
             history: HistorySeries {
                 cpu_load,
                 p_core_load,
@@ -792,10 +893,11 @@ impl DashboardSnapshot {
         snap
     }
 
-    /// Reference Apple M4 snapshot with both 5-Min Forecast and Silicon Die & Radar enabled.
+    /// Reference Apple M4 snapshot with 5-Min Forecast, Silicon Die & Radar, and Battery Vampire enabled.
     pub fn sample_apple_m4_experimental() -> Self {
         let mut snap = Self::sample_apple_m4_with_forecast();
         snap.visibility.show_silicon_die = true;
+        snap.visibility.show_battery_vampire = true;
         let spike = AnomalyBadgeSnapshot {
             label: "CPU Spike".to_string(),
             detail: "CPU 78% (rustc)".to_string(),
@@ -812,6 +914,106 @@ impl DashboardSnapshot {
             active_anomalies: 1,
             latest_anomaly: Some(spike.clone()),
             anomalies: vec![spike],
+        };
+        snap.vampire = BatteryVampireSnapshot {
+            enabled: true,
+            ready: true,
+            total_pkg_wakeups_per_sec: 142.0,
+            total_intr_wakeups_per_sec: 518.0,
+            top_vampires: vec![
+                VampireProcessSnapshot {
+                    pid: 4120,
+                    name: "rustc".to_string(),
+                    energy_impact: 64.2,
+                    cpu_pct: 58.4,
+                    pkg_wakeups_per_sec: 14.0,
+                    intr_wakeups_per_sec: 48.0,
+                    disk_mb_per_sec: 2.4,
+                    est_watts: 4.1,
+                    preventing_sleep: false,
+                    tag_label: "Heavy Drain".to_string(),
+                    severity: 2,
+                },
+                VampireProcessSnapshot {
+                    pid: 2633,
+                    name: "Safari".to_string(),
+                    energy_impact: 28.6,
+                    cpu_pct: 12.2,
+                    pkg_wakeups_per_sec: 24.0,
+                    intr_wakeups_per_sec: 112.0,
+                    disk_mb_per_sec: 0.4,
+                    est_watts: 1.8,
+                    preventing_sleep: true,
+                    tag_label: "Sleep Blocker".to_string(),
+                    severity: 2,
+                },
+                VampireProcessSnapshot {
+                    pid: 1844,
+                    name: "Chromium Helper".to_string(),
+                    energy_impact: 19.4,
+                    cpu_pct: 7.5,
+                    pkg_wakeups_per_sec: 68.0,
+                    intr_wakeups_per_sec: 245.0,
+                    disk_mb_per_sec: 0.1,
+                    est_watts: 1.2,
+                    preventing_sleep: false,
+                    tag_label: "Wakeup Storm".to_string(),
+                    severity: 1,
+                },
+                VampireProcessSnapshot {
+                    pid: 519,
+                    name: "mds_stores".to_string(),
+                    energy_impact: 9.8,
+                    cpu_pct: 4.1,
+                    pkg_wakeups_per_sec: 6.0,
+                    intr_wakeups_per_sec: 32.0,
+                    disk_mb_per_sec: 18.2,
+                    est_watts: 0.6,
+                    preventing_sleep: false,
+                    tag_label: "Disk Churn".to_string(),
+                    severity: 1,
+                },
+                VampireProcessSnapshot {
+                    pid: 413,
+                    name: "WindowServer".to_string(),
+                    energy_impact: 7.2,
+                    cpu_pct: 6.4,
+                    pkg_wakeups_per_sec: 11.0,
+                    intr_wakeups_per_sec: 38.0,
+                    disk_mb_per_sec: 0.0,
+                    est_watts: 0.4,
+                    preventing_sleep: false,
+                    tag_label: "Active".to_string(),
+                    severity: 0,
+                },
+            ],
+            sleep_blockers: vec![
+                SleepBlockerSnapshot {
+                    pid: 2633,
+                    name: "Safari".to_string(),
+                    scope: "Display".to_string(),
+                    reason: "HTMLMediaElement playback".to_string(),
+                },
+                SleepBlockerSnapshot {
+                    pid: 575,
+                    name: "coreaudiod".to_string(),
+                    scope: "Sleep".to_string(),
+                    reason: "audio-out stream".to_string(),
+                },
+            ],
+            last_sleep: Some(SleepDrainSnapshot {
+                duration_secs: 6 * 3600 + 42 * 60,
+                wake_reason: "Lid Open".to_string(),
+                drain_pct: Some(4),
+                drain_mah: Some(182),
+                drain_pct_per_hr: Some(0.6),
+                on_battery: true,
+                dark_wakes_delta: Some(3),
+                high_sleep_drain: false,
+            }),
+            sleep_count: Some(21),
+            dark_wake_count: Some(14),
+            user_wake_count: Some(10),
         };
         snap
     }

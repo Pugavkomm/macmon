@@ -14,6 +14,7 @@ mod processes;
 mod purge;
 mod report;
 mod tray;
+mod vampire;
 
 use config::AppConfig;
 use graphics::{with_autorelease_pool, DashboardSnapshot};
@@ -53,7 +54,8 @@ fn print_help() {
 fn print_once() {
     println!("Collecting system telemetry...");
     let mut collector = Collector::new();
-    let m = collector.sample(500);
+    let mut m = collector.sample(500);
+    m.sleep_stats = vampire::read_pmset_sleep_stats();
 
     println!(
         "\n=== MacMon v{} System Telemetry ===",
@@ -346,6 +348,71 @@ fn print_once() {
         diag.throttle_risk.label(),
     );
 
+    let vamp_state = if cfg.battery_vampire_enabled { "ON" } else { "OFF" };
+    let mut vamp_sampler = vampire::VampireSampler::new();
+    vamp_sampler.sleep_tracker.observe_tick(
+        m.battery_percent,
+        m.battery_details.and_then(|d| d.current_capacity_mah),
+        m.is_plugged(),
+        m.sleep_stats,
+    );
+    let vamp_report = vamp_sampler.sample_blocking(
+        250,
+        5,
+        tray::reference_power_for_vampire(&m),
+    );
+    println!("\n[BATTERY VAMPIRES & WAKEUPS]");
+    println!(
+        "Tracker Mode:    {} (Pkg Wakeups: {:.0}/s | Intr: {:.0}/s | Blockers: {})",
+        vamp_state,
+        vamp_report.total_pkg_wakeups_per_sec,
+        vamp_report.total_intr_wakeups_per_sec,
+        vamp_report.sleep_blockers.len(),
+    );
+    if !vamp_report.top_vampires.is_empty() {
+        println!("Top Energy Vampires:");
+        for v in &vamp_report.top_vampires {
+            println!(
+                "  └─ {:<22} Imp {:>5.1} | {:>5.1}% CPU | wk {:>6} | {} ({})",
+                v.name,
+                v.energy_impact,
+                v.cpu_pct,
+                vampire::format_wakeups_compact(v.pkg_wakeups_per_sec),
+                vampire::format_power_compact(v.est_watts),
+                v.tag.label(),
+            );
+        }
+    }
+    if !vamp_report.sleep_blockers.is_empty() {
+        let list: Vec<String> = vamp_report
+            .sleep_blockers
+            .iter()
+            .take(4)
+            .map(|b| format!("{} ({})", b.name, b.scope_label()))
+            .collect();
+        println!("Sleep Blockers:  {}", list.join(", "));
+    } else {
+        println!("Sleep Blockers:  None (Sleep Allowed)");
+    }
+    if let Some(ref ls) = vamp_report.last_sleep {
+        let drain_s = ls
+            .drain_pct
+            .map(|d| format!(", -{}%", d))
+            .unwrap_or_default();
+        println!(
+            "Last Sleep:      {} (Wake: {}{})",
+            vampire::format_sleep_duration(ls.duration_secs),
+            ls.wake_reason,
+            drain_s,
+        );
+    }
+    if let Some(pm) = vamp_report.pmset_stats {
+        println!(
+            "pmset Counters:  Sleeps {} | Dark Wakes {} | User Wakes {}",
+            pm.sleep_count, pm.dark_wake_count, pm.user_wake_count
+        );
+    }
+
     println!("======================================\n");
 }
 
@@ -425,7 +492,8 @@ fn build_seeded_experimental_snapshot(
     collector: &mut Collector,
     cfg: &AppConfig,
 ) -> DashboardSnapshot {
-    let live = collector.sample(250);
+    let mut live = collector.sample(250);
+    live.sleep_stats = vampire::read_pmset_sleep_stats();
 
     if !live.all_cores().is_empty() && live.cpu_temp.is_some() {
         let hist = seed_history_from_live(&live);
@@ -444,11 +512,26 @@ fn build_seeded_experimental_snapshot(
         let diag_engine = diagnostics::DiagnosticsEngine::seed_demo_from_live(&diag_input);
         tray::sync_dashboard_diagnostics(&mut s, &diag_engine, cfg.silicon_die_enabled);
         s.visibility.show_silicon_die = cfg.silicon_die_enabled;
+
+        let mut vamp_sampler = vampire::VampireSampler::new();
+        vamp_sampler.sleep_tracker.observe_tick(
+            live.battery_percent,
+            live.battery_details.and_then(|d| d.current_capacity_mah),
+            live.is_plugged(),
+            live.sleep_stats,
+        );
+        let vrep = vamp_sampler.sample_blocking(
+            200,
+            5,
+            tray::reference_power_for_vampire(&live),
+        );
+        tray::sync_dashboard_vampire(&mut s, &vrep, cfg.battery_vampire_enabled);
+        s.visibility.show_battery_vampire = cfg.battery_vampire_enabled;
         s
     } else {
         // Fallback when IOReport/SMC is unavailable (e.g. sandboxed CI):
         // use realistic Apple M4 reference snapshot enriched with real host identity where available.
-        let mut snap = DashboardSnapshot::sample_apple_m4();
+        let mut snap = DashboardSnapshot::sample_apple_m4_experimental();
         snap.app_version = env!("CARGO_PKG_VERSION").to_string();
         if let Some(chip) = live.chip_name {
             snap.chip_name = chip;
@@ -460,55 +543,18 @@ fn build_seeded_experimental_snapshot(
             snap.uptime_secs = Some(up);
         }
         snap.temp_scale = tray::temp_scale_from_unit(cfg.temp_unit);
-
-        let forecast_engine =
-            forecast::ForecastEngine::seed_demo_from_live(forecast::ForecastSampleInput {
-                cpu_load_pct: snap.cpu_load_pct,
-                cpu_temp_c: snap.cpu_temp_c,
-                ram_pct: snap.memory.ram_pct,
-                soc_power_w: snap.activity.soc_power_w,
-            });
-        tray::sync_dashboard_forecast(&mut snap, &forecast_engine, cfg.forecast_enabled);
         snap.visibility.show_forecast = cfg.forecast_enabled;
-
-        let p_core_max = snap
-            .cores
-            .iter()
-            .filter(|c| !c.is_efficiency())
-            .map(|c| c.load_pct)
-            .fold(0.0_f32, f32::max);
-        let e_cores: Vec<f32> = snap
-            .cores
-            .iter()
-            .filter(|c| c.is_efficiency())
-            .map(|c| c.load_pct)
-            .collect();
-        let e_core_avg = if e_cores.is_empty() {
-            snap.cpu_load_pct
-        } else {
-            e_cores.iter().sum::<f32>() / e_cores.len() as f32
-        };
-        let diag_input = diagnostics::DiagnosticsInput {
-            cpu_load_pct: snap.cpu_load_pct,
-            p_core_max_pct: p_core_max,
-            e_core_avg_pct: e_core_avg,
-            gpu_load_pct: snap.gpu_load_pct,
-            cpu_temp_c: snap.cpu_temp_c,
-            cpu_temp_peak_c: snap.cpu_temp_peak_c,
-            forecast_temp_5m_c: snap.forecast.cpu_temp_c.as_ref().map(|t| t.predicted_5m),
-            soc_power_w: snap.activity.soc_power_w,
-            gpu_power_w: snap.activity.gpu_power_w,
-            ane_power_w: snap.activity.ane_power_w,
-            ram_pressure_pct: snap.memory.pressure_pct,
-            swap_used_mb: snap.memory.swap_used_mb,
-            disk_total_bps: snap.activity.disk_read_bps + snap.activity.disk_write_bps,
-            net_total_bps: snap.activity.net_in_bps + snap.activity.net_out_bps,
-            top_cpu_process: snap.top_cpu_processes.first().map(|p| p.name.clone()),
-            top_ram_process: snap.top_ram_processes.first().map(|p| p.name.clone()),
-        };
-        let diag_engine = diagnostics::DiagnosticsEngine::seed_demo_from_live(&diag_input);
-        tray::sync_dashboard_diagnostics(&mut snap, &diag_engine, cfg.silicon_die_enabled);
+        if !cfg.forecast_enabled {
+            snap.forecast = graphics::ForecastSnapshot::default();
+        }
         snap.visibility.show_silicon_die = cfg.silicon_die_enabled;
+        if !cfg.silicon_die_enabled {
+            snap.diagnostics = graphics::DiagnosticsSnapshot::default();
+        }
+        snap.visibility.show_battery_vampire = cfg.battery_vampire_enabled;
+        if !cfg.battery_vampire_enabled {
+            snap.vampire = graphics::BatteryVampireSnapshot::default();
+        }
         snap
     }
 }
@@ -676,9 +722,12 @@ fn main() {
         // Spawn single-wakeup background collector thread
         thread::spawn(move || {
             let mut collector = Collector::new();
+            let mut cached_waketime = vampire::read_kernel_waketime_sec();
+            let mut cached_pmset = vampire::read_pmset_sleep_stats();
 
             // Quick initial sample so startup metrics appear immediately without waiting a full interval
-            let initial = collector.sample(250);
+            let mut initial = collector.sample(250);
+            initial.sleep_stats = cached_pmset;
             dispatch_to_main(move || {
                 if let Some(tray_arc) = SHARED_TRAY.get() {
                     if let Ok(mut tray) = tray_arc.lock() {
@@ -692,7 +741,14 @@ fn main() {
                 let interval_secs = SHARED_INTERVAL_SECS.load(Ordering::SeqCst).max(1);
                 thread::sleep(Duration::from_secs(interval_secs));
 
-                let metrics = collector.sample_now();
+                let mut metrics = collector.sample_now();
+                let cur_wt = vampire::read_kernel_waketime_sec();
+                if cur_wt != cached_waketime {
+                    cached_waketime = cur_wt;
+                    cached_pmset = vampire::read_pmset_sleep_stats();
+                }
+                metrics.sleep_stats = cached_pmset;
+
                 dispatch_to_main(move || {
                     if let Some(tray_arc) = SHARED_TRAY.get() {
                         if let Ok(mut tray) = tray_arc.lock() {

@@ -6,7 +6,8 @@
 //! Zero external URLs, CDNs, or extra Cargo crates required.
 
 use crate::graphics::model::{
-    format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
+    format_mem_short, format_minutes_short, format_rate_compact, format_sleep_duration_compact,
+    format_swap_mb, format_uptime, format_wakeups_compact, format_watts_compact,
     DashboardSnapshot,
 };
 use std::fmt::Write as _;
@@ -929,6 +930,77 @@ th {{ color: var(--muted); font-size: 11px; text-transform: uppercase; }}
     }
     html.push_str("</tbody></table></div></div>");
 
+    // 5. Battery Vampires, Wakeups & Overnight Sleep Drain
+    let vmp = &snapshot.vampire;
+    html.push_str("<div class=\"section-card\"><h2>Battery Vampires, Wakeups &amp; Sleep Drain</h2>");
+    html.push_str("<div class=\"badges\" style=\"margin-bottom:10px\">");
+    let _ = write!(
+        html,
+        "<span class=\"pill\">Pkg Wakeups: {}/s &bull; Intr: {}/s</span>\
+         <span class=\"pill\">Sleep Blockers: {}</span>",
+        vmp.total_pkg_wakeups_per_sec.round().max(0.0) as u32,
+        vmp.total_intr_wakeups_per_sec.round().max(0.0) as u32,
+        vmp.sleep_blockers.len(),
+    );
+    if let Some(ref ls) = vmp.last_sleep {
+        let dur = format_sleep_duration_compact(ls.duration_secs);
+        let drain_part = match (ls.drain_pct, ls.drain_pct_per_hr) {
+            (Some(dp), Some(rate)) => format!(" &bull; -{}% ({:.1}%/h)", dp, rate),
+            (Some(dp), None) => format!(" &bull; -{}%", dp),
+            _ => String::new(),
+        };
+        let _ = write!(
+            html,
+            "<span class=\"pill\">Last Sleep: {dur}{drain_part} &bull; Wake: {wake}</span>",
+            dur = html_escape(&dur),
+            wake = html_escape(&ls.wake_reason),
+        );
+    }
+    if let (Some(dw), Some(sc)) = (vmp.dark_wake_count, vmp.sleep_count) {
+        let _ = write!(
+            html,
+            "<span class=\"pill\">Dark Wakes: {} &bull; Sleeps: {}</span>",
+            dw, sc
+        );
+    }
+    html.push_str("</div>");
+
+    html.push_str("<table><thead><tr><th>Process</th><th>PID</th><th>Impact</th><th>CPU %</th><th>Pkg Wk/s</th><th>Intr Wk/s</th><th>Est. Power</th><th>Status</th></tr></thead><tbody>");
+    if vmp.top_vampires.is_empty() {
+        html.push_str("<tr><td colspan=\"8\">No battery vampire samples recorded</td></tr>");
+    } else {
+        for v in &vmp.top_vampires {
+            let _ = write!(
+                html,
+                "<tr><td>{}</td><td>{}</td><td>{:.1}</td><td>{:.1}%</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&v.name),
+                v.pid,
+                v.energy_impact,
+                v.cpu_pct,
+                html_escape(&format_wakeups_compact(v.pkg_wakeups_per_sec)),
+                html_escape(&format_wakeups_compact(v.intr_wakeups_per_sec)),
+                html_escape(&format_watts_compact(v.est_watts)),
+                html_escape(&v.tag_label),
+            );
+        }
+    }
+    html.push_str("</tbody></table><h2 style=\"margin-top:14px\">Active Sleep Blockers (IOKit Assertions)</h2><table><thead><tr><th>Process</th><th>PID</th><th>Scope</th><th>Assertion Reason</th></tr></thead><tbody>");
+    if vmp.sleep_blockers.is_empty() {
+        html.push_str("<tr><td colspan=\"4\">Sleep Allowed — 0 active power assertions</td></tr>");
+    } else {
+        for b in &vmp.sleep_blockers {
+            let _ = write!(
+                html,
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&b.name),
+                b.pid,
+                html_escape(&b.scope),
+                html_escape(&b.reason),
+            );
+        }
+    }
+    html.push_str("</tbody></table></div>");
+
     html.push_str(
         r#"</div>
 <script>
@@ -976,6 +1048,9 @@ mod tests {
         assert!(html.contains("Apple Silicon SoC Die Floorplan"));
         assert!(html.contains("<svg"));
         assert!(html.contains("5-Minute CPU Load Forecast vs Actual"));
+        assert!(html.contains("Battery Vampires, Wakeups &amp; Sleep Drain"));
+        assert!(html.contains("Wakeup Storm"));
+        assert!(html.contains("Chromium Helper"));
         assert!(html.contains("CPU Spike"));
         assert!(html.contains("ollama"));
         assert!(
