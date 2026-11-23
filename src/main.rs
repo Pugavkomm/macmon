@@ -4,6 +4,7 @@ extern crate objc;
 
 mod autostart;
 mod config;
+mod history;
 mod metrics;
 mod purge;
 mod tray;
