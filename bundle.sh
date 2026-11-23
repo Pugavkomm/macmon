@@ -23,6 +23,7 @@ else
 fi
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
 
 # Read version from Cargo.toml
 APP_VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "$DIR/Cargo.toml")"
@@ -36,11 +37,15 @@ APP_DIR_ARG="${2:-$DIR/MacMon.app}"
 stamp_sdk_version() {
     local in_bin="$1"
     local out_bin="$2"
+    local tmp_unsigned="${out_bin}.unsigned"
+    cp "$in_bin" "$tmp_unsigned"
+    codesign --remove-signature "$tmp_unsigned" 2>/dev/null || true
     if [ -n "${MACMON_SDK_VERSION:-}" ]; then
         echo "==> Setting Mach-O build version (minos ${MACOSX_DEPLOYMENT_TARGET}, sdk ${MACMON_SDK_VERSION})..."
-        xcrun vtool -set-build-version macos "$MACOSX_DEPLOYMENT_TARGET" "$MACMON_SDK_VERSION" -replace -output "$out_bin" "$in_bin"
+        xcrun vtool -set-build-version macos "$MACOSX_DEPLOYMENT_TARGET" "$MACMON_SDK_VERSION" -replace -output "$out_bin" "$tmp_unsigned"
+        rm -f "$tmp_unsigned"
     else
-        cp "$in_bin" "$out_bin"
+        mv "$tmp_unsigned" "$out_bin"
     fi
 }
 

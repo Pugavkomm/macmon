@@ -97,15 +97,12 @@ rm -f "$DMG_PATH"
 
 echo "==> Generating compressed DMG ($VOL_NAME)..."
 
-# Try native hdiutil create first.
-# If running in a sandboxed or restricted environment without raw disk device access,
-# fallback to hdiutil makehybrid + hdiutil convert.
-if ! hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH" 2>/dev/null; then
-    echo "==> 'hdiutil create' restricted by environment, using makehybrid + convert fallback..."
-    TEMP_RAW="$WORK_DIR/hybrid_raw.dmg"
-    hdiutil makehybrid -hfs -hfs-volume-name "$VOL_NAME" -o "$TEMP_RAW" "$STAGING_DIR" >/dev/null
-    hdiutil convert "$TEMP_RAW" -format UDZO -o "$DMG_PATH" -ov >/dev/null
-    rm -f "$TEMP_RAW"
+# Use native `hdiutil create` directly; avoid `makehybrid -hfs` which injects
+# legacy `com.apple.FinderInfo` extended attributes that invalidate `codesign --strict`.
+if ! hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"; then
+    echo "Error: 'hdiutil create' failed (likely sandboxed disk-image restriction)." >&2
+    echo "Refusing 'hdiutil makehybrid -hfs' fallback because it adds FinderInfo detritus that breaks app code signatures on macOS Sequoia." >&2
+    exit 1
 fi
 
 # Verify the generated DMG image
