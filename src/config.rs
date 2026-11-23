@@ -149,6 +149,8 @@ pub struct AppConfig {
     pub high_contrast_borders: bool,
     #[serde(default)]
     pub theme_style: ThemeStyle,
+    #[serde(default = "default_true")]
+    pub forecast_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -162,6 +164,7 @@ impl Default for AppConfig {
             hud: HudConfig::default(),
             high_contrast_borders: true,
             theme_style: ThemeStyle::Default,
+            forecast_enabled: true,
         }
     }
 }
@@ -226,12 +229,14 @@ mod tests {
         assert_eq!(cfg.hud.y, None);
         assert!(cfg.high_contrast_borders);
         assert_eq!(cfg.theme_style, ThemeStyle::Default);
+        assert!(cfg.forecast_enabled);
     }
 
     #[test]
     fn test_partial_and_empty_json_defaults() {
         let empty: AppConfig = serde_json::from_str("{}").expect("empty JSON should parse");
         assert_eq!(empty, AppConfig::default());
+        assert!(empty.forecast_enabled);
 
         let partial = r#"{
             "style": "Detailed",
@@ -264,6 +269,7 @@ mod tests {
         assert!(!cfg.hud.enabled);
         assert!(cfg.high_contrast_borders);
         assert_eq!(cfg.theme_style, ThemeStyle::Default);
+        assert!(cfg.forecast_enabled);
     }
 
     #[test]
@@ -293,6 +299,7 @@ mod tests {
         assert_eq!(cfg.hud, HudConfig::default());
         assert!(cfg.high_contrast_borders);
         assert_eq!(cfg.theme_style, ThemeStyle::Default);
+        assert!(cfg.forecast_enabled);
     }
 
     #[test]
@@ -324,15 +331,17 @@ mod tests {
             },
             high_contrast_borders: false,
             theme_style: ThemeStyle::Grayscale,
+            forecast_enabled: false,
         };
 
         let json = serde_json::to_string_pretty(&original).expect("serialize config");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
         assert_eq!(parsed, original);
 
-        // Explicit explicit opt-out must persist cleanly
+        // Explicit opt-out must persist cleanly
         assert!(!parsed.high_contrast_borders);
         assert_eq!(parsed.theme_style, ThemeStyle::Grayscale);
+        assert!(!parsed.forecast_enabled);
     }
 
     #[test]

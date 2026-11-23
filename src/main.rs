@@ -5,6 +5,7 @@ extern crate objc;
 mod autostart;
 mod battery;
 mod config;
+mod forecast;
 mod graphics;
 mod history;
 mod metrics;
