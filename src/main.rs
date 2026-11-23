@@ -310,6 +310,20 @@ fn print_once() {
         }
     }
 
+    // 5-Minute Forecast Status
+    let cfg = AppConfig::load();
+    let forecast_state = if cfg.forecast_enabled { "ON" } else { "OFF" };
+    let horizon_mins =
+        (forecast::FORECAST_BUCKET_SECS as usize * forecast::FORECAST_HORIZON_STEPS) / 60;
+    println!("\n[5-MIN FORECAST]");
+    println!(
+        "Forecast Mode:   {} ({}, {}s buckets, {}m comparison horizon)",
+        forecast_state,
+        forecast::FORECAST_ALGORITHM_NAME,
+        forecast::FORECAST_BUCKET_SECS,
+        horizon_mins,
+    );
+
     println!("======================================\n");
 }
 
@@ -404,6 +418,11 @@ fn run_render_preview(out_dir: &Path) -> Result<(), String> {
         let mut ps = processes::ProcessSampler::new();
         let procs = ps.sample_blocking(250, 5);
         tray::sync_dashboard_processes(&mut s, &procs, false);
+        let forecast_engine = forecast::ForecastEngine::seed_demo_from_live(
+            tray::forecast_input_from_metrics(&live),
+        );
+        tray::sync_dashboard_forecast(&mut s, &forecast_engine, cfg.forecast_enabled);
+        s.visibility.show_forecast = cfg.forecast_enabled;
         s
     } else {
         // Fallback when IOReport/SMC is unavailable (e.g. sandboxed CI):
@@ -419,6 +438,15 @@ fn run_render_preview(out_dir: &Path) -> Result<(), String> {
         if let Some(up) = live.uptime_secs {
             snap.uptime_secs = Some(up);
         }
+        let forecast_engine =
+            forecast::ForecastEngine::seed_demo_from_live(forecast::ForecastSampleInput {
+                cpu_load_pct: snap.cpu_load_pct,
+                cpu_temp_c: snap.cpu_temp_c,
+                ram_pct: snap.memory.ram_pct,
+                soc_power_w: snap.activity.soc_power_w,
+            });
+        tray::sync_dashboard_forecast(&mut snap, &forecast_engine, cfg.forecast_enabled);
+        snap.visibility.show_forecast = cfg.forecast_enabled;
         snap
     };
 

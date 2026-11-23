@@ -1,10 +1,14 @@
 #![allow(unexpected_cfgs)]
 
 use crate::config::{AppConfig, DisplayStyle, TempUnit};
+use crate::forecast::{
+    ForecastEngine, ForecastMetricReport, ForecastSampleInput, ForecastTimelineReport,
+};
 use crate::graphics::{
     self, ActivitySnapshot, BatteryHealthSnapshot, CardKind, CoreSample, DashboardSnapshot,
-    FanSample, FloatingHud, MemorySnapshot, ProcessSample, RenderVisibility, SensorSample,
-    TempScale, FONT_WEIGHT_REGULAR, ns_font, ns_string_auto, with_autorelease_pool,
+    FanSample, FloatingHud, ForecastMetricSummary, ForecastSnapshot, ForecastTimelineSeries,
+    MemorySnapshot, ProcessSample, RenderVisibility, SensorSample, TempScale, FONT_WEIGHT_REGULAR,
+    ns_font, ns_string_auto, with_autorelease_pool,
 };
 use crate::history::MetricsHistory;
 use crate::metrics::{FanInfo, SystemMetrics, TierInfo};
@@ -266,7 +270,7 @@ pub fn render_visibility_from_config(config: &AppConfig) -> RenderVisibility {
         show_memory: config.sections.show_memory,
         show_activity: config.sections.show_activity,
         show_processes: config.sections.show_processes,
-        show_forecast: false,
+        show_forecast: config.forecast_enabled,
     }
 }
 
@@ -444,6 +448,60 @@ pub fn sync_dashboard_processes(
         });
     }
     dst.processes_warming_up = warming_up;
+}
+
+/// Extracts the minimal telemetry sample needed by the 5-minute heuristic forecast engine.
+pub fn forecast_input_from_metrics(m: &SystemMetrics) -> ForecastSampleInput {
+    ForecastSampleInput {
+        cpu_load_pct: m.cpu_load_pct,
+        cpu_temp_c: m.cpu_temp,
+        ram_pct: m.ram_pct() as f32,
+        soc_power_w: m.soc_power_w,
+    }
+}
+
+/// Synchronizes the 5-minute forecast engine output into `DashboardSnapshot` in-place.
+///
+/// When `enabled` is `false`, resets `dst.forecast` to default without computing `engine.report()`.
+pub fn sync_dashboard_forecast(
+    dst: &mut DashboardSnapshot,
+    engine: &ForecastEngine,
+    enabled: bool,
+) {
+    if !enabled {
+        dst.forecast = ForecastSnapshot::default();
+        return;
+    }
+
+    let report = engine.report();
+    let map_metric = |m: ForecastMetricReport| ForecastMetricSummary {
+        current: m.current,
+        predicted_5m: m.predicted_5m,
+        mae: m.mae,
+        rmse: m.rmse,
+        delta_5m: m.delta_5m,
+    };
+    let map_timeline = |t: ForecastTimelineReport| ForecastTimelineSeries {
+        past_actual: t.past_actual,
+        past_predicted: t.past_predicted,
+        future_predicted: t.future_predicted,
+        future_low: t.future_low,
+        future_high: t.future_high,
+    };
+
+    dst.forecast = ForecastSnapshot {
+        enabled: true,
+        elapsed_secs: report.elapsed_secs,
+        comparison_lag_secs: report.comparison_lag_secs,
+        matured_pairs: report.matured_pairs,
+        algorithm_name: report.algorithm_name.to_string(),
+        cpu_load: map_metric(report.cpu_load),
+        cpu_temp_c: report.cpu_temp_c.map(map_metric),
+        ram_pct: map_metric(report.ram_pct),
+        soc_power_w: map_metric(report.soc_power_w),
+        cpu_timeline: map_timeline(report.cpu_timeline),
+        temp_timeline: map_timeline(report.temp_timeline),
+    };
 }
 
 /// Builds a fresh `DashboardSnapshot` from `(&SystemMetrics, &MetricsHistory, &AppConfig)`.
@@ -721,6 +779,7 @@ pub const TAG_COPY_STATS: isize = 301;
 pub const TAG_PURGE_MEMORY: isize = 302;
 pub const TAG_LAUNCH_AT_LOGIN: isize = 303;
 pub const TAG_TOGGLE_HUD: isize = 304;
+pub const TAG_TOGGLE_FORECAST: isize = 305;
 
 // Menu Bar Metric Toggles
 pub const TAG_MB_MINI_GRAPH: isize = 401;
@@ -775,6 +834,7 @@ pub fn apply_config_action(config: &mut AppConfig, tag: isize) -> bool {
         TAG_SEC_PROCESSES => config.sections.show_processes = !config.sections.show_processes,
         TAG_HIGH_CONTRAST => config.high_contrast_borders = !config.high_contrast_borders,
         TAG_TOGGLE_HUD => config.hud.enabled = !config.hud.enabled,
+        TAG_TOGGLE_FORECAST => config.forecast_enabled = !config.forecast_enabled,
 
         TAG_TEMP_CELSIUS => config.temp_unit = TempUnit::Celsius,
         TAG_TEMP_FAHRENHEIT => config.temp_unit = TempUnit::Fahrenheit,
@@ -800,7 +860,10 @@ pub struct LazyRenderState {
     pub dropdown_redraw_count: AtomicU64,
     pub hud_redraw_count: AtomicU64,
     pub process_sample_count: AtomicU64,
+    pub forecast_sample_count: AtomicU64,
     pub history: MetricsHistory,
+    pub forecast_engine: ForecastEngine,
+    pub last_forecast_tick: Option<std::time::Instant>,
     pub latest_metrics: Option<SystemMetrics>,
     pub process_sampler: ProcessSampler,
     pub latest_processes: TopProcesses,
@@ -824,7 +887,10 @@ impl LazyRenderState {
             dropdown_redraw_count: AtomicU64::new(0),
             hud_redraw_count: AtomicU64::new(0),
             process_sample_count: AtomicU64::new(0),
+            forecast_sample_count: AtomicU64::new(0),
             history: MetricsHistory::new(),
+            forecast_engine: ForecastEngine::new(),
+            last_forecast_tick: None,
             latest_metrics: None,
             process_sampler: ProcessSampler::new(),
             latest_processes: TopProcesses::default(),
@@ -855,6 +921,11 @@ impl LazyRenderState {
         self.process_sample_count.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
+    pub fn forecast_samples(&self) -> u64 {
+        self.forecast_sample_count.load(Ordering::SeqCst)
+    }
+
     /// Records a new metrics tick and returns `true` if dropdown cards must redraw.
     #[allow(dead_code)]
     pub fn on_metrics_tick(&mut self, m: SystemMetrics, config: &AppConfig) -> bool {
@@ -863,6 +934,7 @@ impl LazyRenderState {
 
     /// Records a new metrics tick and returns `(redraw_dropdown, redraw_hud)`.
     ///
+    /// - When `config.forecast_enabled` is `false`: performs ZERO `forecast_engine` work.
     /// - When BOTH menu and HUD are closed: performs ZERO snapshot rebuilds and ZERO process syscalls.
     /// - When ONLY HUD is open: syncs snapshot for HUD, performs ZERO dropdown redraws and ZERO process syscalls.
     /// - When menu is open: samples processes lazily (if enabled) and syncs dropdown (+ HUD if open).
@@ -872,6 +944,18 @@ impl LazyRenderState {
         config: &AppConfig,
     ) -> (bool, bool) {
         self.history.push(&m);
+        if config.forecast_enabled {
+            let dt_secs = self
+                .last_forecast_tick
+                .map(|t| t.elapsed().as_secs_f32().clamp(0.1, 30.0))
+                .unwrap_or(config.interval_secs.max(1) as f32);
+            self.last_forecast_tick = Some(std::time::Instant::now());
+            self.forecast_engine
+                .push_sample(forecast_input_from_metrics(&m), dt_secs);
+            self.forecast_sample_count.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.last_forecast_tick = None;
+        }
         self.latest_metrics = Some(m);
         self.needs_redraw.store(true, Ordering::SeqCst);
 
@@ -889,6 +973,38 @@ impl LazyRenderState {
             (menu_open, hud_open)
         } else {
             (false, false)
+        }
+    }
+
+    /// Handles toggling 5-Minute Forecast mode ON or OFF.
+    ///
+    /// - OFF -> ON: resets `forecast_engine` & `last_forecast_tick`, and immediately feeds one
+    ///   initial sample from `latest_metrics` (if available) so the card initializes cleanly.
+    /// - ON -> OFF: resets `forecast_engine` & clears `last_forecast_tick` so no stale history
+    ///   lingers, and immediately clears `shared_snapshot.forecast` without computing a report.
+    pub fn on_forecast_toggled(&mut self, enabled: bool, config: &AppConfig) {
+        self.forecast_engine.reset();
+        self.last_forecast_tick = None;
+        self.needs_redraw.store(true, Ordering::SeqCst);
+
+        if enabled {
+            if let Some(ref m) = self.latest_metrics {
+                let dt_secs = config.interval_secs.max(1) as f32;
+                self.forecast_engine
+                    .push_sample(forecast_input_from_metrics(m), dt_secs);
+                self.last_forecast_tick = Some(std::time::Instant::now());
+                self.forecast_sample_count.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.is_menu_open() {
+                self.sync_snapshot_now(config, true, self.is_hud_open());
+            }
+        } else {
+            let mut guard = match self.shared_snapshot.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.visibility.show_forecast = false;
+            guard.forecast = ForecastSnapshot::default();
         }
     }
 
@@ -980,9 +1096,12 @@ impl LazyRenderState {
             guard.theme_style = theme_style_from_config(config.theme_style);
         }
         sync_dashboard_processes(&mut guard, &self.latest_processes, self.processes_warming_up);
-        self.needs_redraw.store(false, Ordering::SeqCst);
         if count_dropdown {
+            sync_dashboard_forecast(&mut guard, &self.forecast_engine, config.forecast_enabled);
+            self.needs_redraw.store(false, Ordering::SeqCst);
             self.dropdown_redraw_count.fetch_add(1, Ordering::SeqCst);
+        } else if !config.forecast_enabled {
+            guard.forecast = ForecastSnapshot::default();
         }
         if count_hud {
             self.hud_redraw_count.fetch_add(1, Ordering::SeqCst);
@@ -1011,6 +1130,7 @@ pub struct TrayUi {
     pub item_purge: Id,
     pub _item_copy_stats: Id,
     pub item_toggle_hud: Id,
+    pub item_toggle_forecast: Id,
     pub item_launch_at_login: Id,
 
     // Display Style items
@@ -1116,7 +1236,7 @@ impl TrayUi {
             let _: () = msg_send![menu, setAutoenablesItems: NO as BOOL];
             let _: () = msg_send![menu, setDelegate: handler];
 
-            // 3. Lazy render state + 6 custom native Retina NSView dashboard cards
+            // 3. Lazy render state + 7 custom native Retina NSView dashboard cards
             let render_state = LazyRenderState::new(&config);
             let vis = render_visibility_from_config(&config);
             let mut card_items = [NIL; CardKind::COUNT];
@@ -1152,6 +1272,12 @@ impl TrayUi {
                 handler,
                 "📌 Pin Floating HUD",
                 TAG_TOGGLE_HUD,
+            );
+            let item_toggle_forecast = add_action_item(
+                menu,
+                handler,
+                "📈 5-Min Forecast Mode",
+                TAG_TOGGLE_FORECAST,
             );
 
             // Floating HUD overlay panel (non-activating translucent vibrancy)
@@ -1323,6 +1449,7 @@ impl TrayUi {
                 item_purge,
                 _item_copy_stats: item_copy_stats,
                 item_toggle_hud,
+                item_toggle_forecast,
                 item_launch_at_login,
 
                 item_style_compact,
@@ -1496,9 +1623,29 @@ impl TrayUi {
             }
         }
 
+        let mut need_refresh_cards = false;
+        if tag == TAG_TOGGLE_FORECAST {
+            self.render_state
+                .on_forecast_toggled(self.config.forecast_enabled, &self.config);
+            if self.render_state.is_menu_open() {
+                need_refresh_cards = true;
+            } else {
+                let idx = CardKind::Forecast.as_tag() as usize;
+                let item = self.card_items[idx];
+                if !item.is_null() {
+                    unsafe {
+                        let _: () = msg_send![
+                            item,
+                            setHidden: if self.config.forecast_enabled { NO } else { YES }
+                        ];
+                    }
+                }
+            }
+        }
+
         self.update_checkmarks();
         self.update_status_item();
-        if self.render_state.on_config_changed(&self.config) {
+        if need_refresh_cards || self.render_state.on_config_changed(&self.config) {
             self.refresh_visible_cards();
         }
         if self.render_state.is_hud_open() {
@@ -1642,8 +1789,9 @@ impl TrayUi {
             );
             set_check(self.item_high_contrast, self.config.high_contrast_borders);
 
-            // HUD & Launch at login checkmarks
+            // HUD, Forecast & Launch at login checkmarks
             set_check(self.item_toggle_hud, self.config.hud.enabled);
+            set_check(self.item_toggle_forecast, self.config.forecast_enabled);
 
             // Temperature unit checkmarks
             set_check(self.item_temp_celsius, self.config.temp_unit == TempUnit::Celsius);
@@ -2197,6 +2345,7 @@ mod tests {
             TAG_PURGE_MEMORY,
             TAG_LAUNCH_AT_LOGIN,
             TAG_TOGGLE_HUD,
+            TAG_TOGGLE_FORECAST,
             TAG_MB_MINI_GRAPH,
             TAG_MB_TEMP,
             TAG_MB_CPU_LOAD,
@@ -2285,6 +2434,13 @@ mod tests {
         assert!(apply_config_action(&mut cfg, TAG_TOGGLE_HUD));
         assert!(cfg.hud.enabled);
 
+        // 5-Min Forecast toggle (defaults to true)
+        assert!(cfg.forecast_enabled);
+        assert!(apply_config_action(&mut cfg, TAG_TOGGLE_FORECAST));
+        assert!(!cfg.forecast_enabled);
+        assert!(apply_config_action(&mut cfg, TAG_TOGGLE_FORECAST));
+        assert!(cfg.forecast_enabled);
+
         // Unknown tag ignored
         assert!(!apply_config_action(&mut cfg, 9999));
     }
@@ -2316,13 +2472,16 @@ mod tests {
         assert_eq!(snap.temp_scale, TempScale::Fahrenheit);
         assert!(!snap.visibility.show_per_core);
         assert!(snap.visibility.show_charts);
+        assert!(snap.visibility.show_forecast);
         assert!(snap.high_contrast_borders);
         assert_eq!(snap.theme_style, graphics::ThemeStyle::Default);
         cfg.high_contrast_borders = false;
         cfg.theme_style = crate::config::ThemeStyle::Grayscale;
+        cfg.forecast_enabled = false;
         let snap_std = build_dashboard_snapshot(&m, &hist, &cfg);
         assert!(!snap_std.high_contrast_borders);
         assert_eq!(snap_std.theme_style, graphics::ThemeStyle::Grayscale);
+        assert!(!snap_std.visibility.show_forecast);
         assert_eq!(snap.history.cpu_load.len(), 2);
         assert_eq!(snap.history.cpu_temp_c.len(), 2);
         assert_eq!(snap.memory.pressure_pct, Some(24));
@@ -2443,5 +2602,113 @@ mod tests {
         assert!(!state.process_sampler.is_cold());
         state.on_menu_did_close();
         assert!(state.process_sampler.is_cold());
+    }
+
+    #[test]
+    fn test_forecast_engine_lazy_and_disabled_zero_work() {
+        let mut cfg = AppConfig::default();
+        cfg.forecast_enabled = false;
+        let mut state = LazyRenderState::new(&cfg);
+
+        // 1. Disabled -> 20 ticks produce ZERO forecast samples and keep snapshot disabled
+        for i in 0..20u32 {
+            let mut m = sample_rich_metrics();
+            m.cpu_load_pct = 20.0 + i as f32;
+            let did_redraw = state.on_metrics_tick(m, &cfg);
+            assert!(!did_redraw);
+        }
+        assert_eq!(state.forecast_samples(), 0);
+        assert!(state.last_forecast_tick.is_none());
+        {
+            let snap = state.shared_snapshot.lock().unwrap();
+            assert!(!snap.visibility.show_forecast);
+            assert!(!snap.forecast.enabled);
+        }
+
+        // Opening menu while disabled still keeps forecast hidden & uncomputed
+        assert!(state.on_menu_will_open(&cfg));
+        {
+            let snap = state.shared_snapshot.lock().unwrap();
+            assert!(!snap.visibility.show_forecast);
+            assert!(!snap.forecast.enabled);
+            assert!(snap.forecast.cpu_timeline.future_predicted.is_empty());
+        }
+        state.on_menu_did_close();
+
+        // 2. Toggle ON -> resets cleanly, seeds 1 initial sample from latest_metrics,
+        //    and subsequent ticks accumulate samples while keeping report sync lazy while closed.
+        let redraws_before_enable = state.dropdown_redraws();
+        cfg.forecast_enabled = true;
+        state.on_forecast_toggled(true, &cfg);
+        assert_eq!(state.forecast_samples(), 1);
+        assert_eq!(state.dropdown_redraws(), redraws_before_enable);
+        assert!(
+            !state.shared_snapshot.lock().unwrap().forecast.enabled,
+            "forecast report must remain lazy while menu is closed"
+        );
+
+        for i in 0..5u32 {
+            let mut m = sample_rich_metrics();
+            m.cpu_load_pct = 35.0 + i as f32 * 2.0;
+            m.cpu_temp = Some(48.0 + i as f32 * 0.5);
+            assert!(!state.on_metrics_tick(m, &cfg));
+        }
+        assert_eq!(state.forecast_samples(), 6);
+        assert_eq!(state.dropdown_redraws(), redraws_before_enable);
+
+        // Opening menu populates snap.forecast lazily with valid predictions!
+        assert!(state.on_menu_will_open(&cfg));
+        assert_eq!(state.dropdown_redraws(), redraws_before_enable + 1);
+        {
+            let snap = state.shared_snapshot.lock().unwrap();
+            assert!(snap.visibility.show_forecast);
+            assert!(snap.forecast.enabled);
+            assert_eq!(
+                snap.forecast.algorithm_name,
+                crate::forecast::FORECAST_ALGORITHM_NAME
+            );
+            assert!(snap.forecast.cpu_load.predicted_5m.is_finite());
+            assert!((0.0..=100.0).contains(&snap.forecast.cpu_load.predicted_5m));
+            assert_eq!(
+                snap.forecast.cpu_timeline.future_predicted.len(),
+                crate::forecast::FORECAST_HORIZON_STEPS
+            );
+            let temp_fcst = snap
+                .forecast
+                .cpu_temp_c
+                .as_ref()
+                .expect("CPU temp forecast should be populated");
+            assert!(temp_fcst.predicted_5m.is_finite());
+        }
+        state.on_menu_did_close();
+
+        // 3. Toggle back OFF -> stops sampling & clears snap.forecast.enabled == false immediately
+        cfg.forecast_enabled = false;
+        state.on_forecast_toggled(false, &cfg);
+        let samples_after_disable = state.forecast_samples();
+        assert!(state.last_forecast_tick.is_none());
+        {
+            let snap = state.shared_snapshot.lock().unwrap();
+            assert!(!snap.visibility.show_forecast);
+            assert!(!snap.forecast.enabled);
+            assert!(snap.forecast.cpu_timeline.future_predicted.is_empty());
+        }
+
+        for _ in 0..10 {
+            assert!(!state.on_metrics_tick(sample_rich_metrics(), &cfg));
+        }
+        assert_eq!(
+            state.forecast_samples(),
+            samples_after_disable,
+            "disabled forecast mode must perform zero sampling on ticks"
+        );
+        assert!(state.last_forecast_tick.is_none());
+
+        assert!(state.on_menu_will_open(&cfg));
+        {
+            let snap = state.shared_snapshot.lock().unwrap();
+            assert!(!snap.visibility.show_forecast);
+            assert!(!snap.forecast.enabled);
+        }
     }
 }
