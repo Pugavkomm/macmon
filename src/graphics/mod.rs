@@ -1,0 +1,351 @@
+//! Native macOS AppKit / CoreGraphics Retina graphical rendering engine for MacMon v2.0.0.
+//!
+//! Provides:
+//! - Strict Objective-C autorelease hygiene (`with_autorelease_pool`, `ns_string_auto`, `ns_font`, `ThemeColors`)
+//! - Self-contained view-model contract (`DashboardSnapshot` & friends)
+//! - Pure unit-tested chart/layout/geometry math (`normalize_series`, `compute_memory_segments`,
+//!   `compute_core_bar_layout`, `thermal_level`, `card_height`)
+//! - 5 custom native Retina `NSView` cards (`create_card_view`, `update_card_frame`, `invalidate_card_view`)
+//! - Retina template menu bar mini-graph widget (`render_menubar_widget_image`)
+//! - Offscreen 2x Retina Dark/Light Aqua PNG preview renderer (`render_dashboard_preview_png`)
+
+#![allow(dead_code, unused_imports)]
+
+pub mod cards;
+pub mod layout;
+pub mod menubar;
+pub mod model;
+pub mod objc_helpers;
+pub mod preview;
+
+pub use cards::{create_card_view, invalidate_card_view, update_card_frame};
+pub use layout::{
+    card_height, compute_auto_range, compute_core_bar_layout, compute_memory_segments,
+    compute_power_range, compute_rate_range, compute_temp_range, normalize_series, pressure_level,
+    thermal_fill_ratio, thermal_level, visible_cards, ChartRange, CoreBarRect, MemorySegments,
+    Point, PressureLevel, Rect, ThermalLevel, CARD_WIDTH,
+};
+pub use menubar::{render_menubar_widget_image, MENUBAR_WIDGET_H, MENUBAR_WIDGET_W};
+pub use model::{
+    format_rate_compact, format_swap_mb, format_uptime, ActivitySnapshot, CardKind, CoreSample,
+    DashboardSnapshot, FanSample, HistorySeries, MemorySnapshot, RenderVisibility, SensorSample,
+    TempScale,
+};
+pub use objc_helpers::{
+    ns_font, ns_string_auto, with_autorelease_pool, Id, NSPoint, NSRect, NSSize, TextAlign,
+    ThemeColors, FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR, FONT_WEIGHT_SEMIBOLD,
+    NIL,
+};
+pub use preview::{render_dashboard_preview_png, render_menubar_widget_preview_png};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_temp_scale_conversion_and_formatting() {
+        assert!((TempScale::Celsius.convert(45.0) - 45.0).abs() < 1e-4);
+        assert!((TempScale::Fahrenheit.convert(0.0) - 32.0).abs() < 1e-4);
+        assert!((TempScale::Fahrenheit.convert(100.0) - 212.0).abs() < 1e-4);
+        assert_eq!(TempScale::Celsius.format_temp(45.2), "45.2°C");
+        assert_eq!(TempScale::Fahrenheit.format_temp(50.0), "122.0°F");
+    }
+
+    #[test]
+    fn test_normalize_series_fixed_percent_range() {
+        let plot = Rect::new(10.0, 20.0, 100.0, 50.0);
+        let pts = normalize_series(&[0.0, 50.0, 100.0], plot, ChartRange::PERCENT);
+        assert_eq!(pts.len(), 3);
+        // 0% -> bottom (y = 70), 50% -> mid (y = 45), 100% -> top (y = 20)
+        assert!((pts[0].x - 10.0).abs() < 1e-6);
+        assert!((pts[0].y - 70.0).abs() < 1e-6);
+        assert!((pts[1].x - 60.0).abs() < 1e-6);
+        assert!((pts[1].y - 45.0).abs() < 1e-6);
+        assert!((pts[2].x - 110.0).abs() < 1e-6);
+        assert!((pts[2].y - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_normalize_series_edge_cases() {
+        let plot = Rect::new(0.0, 0.0, 100.0, 40.0);
+        assert!(normalize_series(&[], plot, ChartRange::PERCENT).is_empty());
+
+        // Single sample becomes a crisp horizontal span across plot
+        let single = normalize_series(&[50.0], plot, ChartRange::PERCENT);
+        assert_eq!(single.len(), 2);
+        assert!((single[0].x - 0.0).abs() < 1e-6);
+        assert!((single[1].x - 100.0).abs() < 1e-6);
+        assert!((single[0].y - 20.0).abs() < 1e-6);
+
+        // NaN / Inf / out-of-range values never produce NaN coordinates
+        let weird = normalize_series(
+            &[f32::NAN, -50.0, 250.0, f32::INFINITY],
+            plot,
+            ChartRange::PERCENT,
+        );
+        assert_eq!(weird.len(), 4);
+        for p in weird {
+            assert!(p.x.is_finite() && p.y.is_finite());
+            assert!(p.y >= plot.y && p.y <= plot.bottom());
+        }
+    }
+
+    #[test]
+    fn test_auto_scaling_ranges() {
+        let power_low = compute_power_range(&[2.0, 4.0, 5.0]);
+        assert_eq!(power_low.min, 0.0);
+        assert!((power_low.max - 10.0).abs() < 1e-4);
+
+        let power_high = compute_power_range(&[5.0, 20.0]);
+        assert!((power_high.max - 23.0).abs() < 1e-3);
+
+        let rate_idle = compute_rate_range(&[0.0, 128.0], &[64.0]);
+        assert_eq!(rate_idle.min, 0.0);
+        assert!((rate_idle.max - 1024.0).abs() < 1e-3);
+
+        let temp_r = compute_temp_range(&[42.0, 58.0], &[38.0, 44.0]);
+        assert!(temp_r.min <= 35.0);
+        assert!(temp_r.max >= 65.0);
+        assert!(temp_r.max - temp_r.min >= 25.0);
+    }
+
+    #[test]
+    fn test_memory_segments_sum_cleanly_without_overflow_or_nan() {
+        let mem = MemorySnapshot {
+            ram_used_gb: 9.6,
+            ram_total_gb: 16.0,
+            ram_pct: 60.0,
+            pressure_pct: Some(24),
+            wired_gb: 2.8,
+            active_gb: 5.3,
+            compressed_gb: 1.5,
+            free_gb: 6.4,
+            ..Default::default()
+        };
+        let segs = compute_memory_segments(&mem, 296.0);
+        assert!((segs.total() - 296.0).abs() < 1e-6);
+        assert!(segs.wired_w > 0.0 && segs.active_w > segs.wired_w);
+        assert!(segs.compressed_w > 0.0 && segs.free_w > 0.0);
+
+        // Degenerate / NaN / zero inputs
+        let bad = MemorySnapshot {
+            ram_used_gb: f64::NAN,
+            ram_total_gb: 0.0,
+            ram_pct: f32::INFINITY,
+            wired_gb: -1.0,
+            active_gb: f64::NAN,
+            compressed_gb: f64::INFINITY,
+            free_gb: -5.0,
+            ..Default::default()
+        };
+        let bad_segs = compute_memory_segments(&bad, 296.0);
+        assert!(bad_segs.wired_w.is_finite() && bad_segs.free_w.is_finite());
+        assert!((bad_segs.total() - 296.0).abs() < 1e-6);
+
+        // Fallback when VM details are zero but total/used are populated
+        let fallback = MemorySnapshot {
+            ram_used_gb: 8.0,
+            ram_total_gb: 16.0,
+            ram_pct: 50.0,
+            ..Default::default()
+        };
+        let fb_segs = compute_memory_segments(&fallback, 200.0);
+        assert!((fb_segs.active_w - 100.0).abs() < 1e-6);
+        assert!((fb_segs.free_w - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_per_core_bar_layout_for_8_10_12_16_24_cores() {
+        for &count in &[8usize, 10, 12, 16, 24] {
+            let e_cnt = count / 2;
+            let cores: Vec<CoreSample> = (0..count)
+                .map(|i| {
+                    let is_e = i < e_cnt;
+                    CoreSample {
+                        label: if is_e {
+                            format!("E{}", i)
+                        } else {
+                            format!("P{}", i - e_cnt)
+                        },
+                        tier: if is_e { "E".into() } else { "P".into() },
+                        load_pct: 25.0,
+                        freq_mhz: 2800,
+                    }
+                })
+                .collect();
+
+            let (rects, total_h) = compute_core_bar_layout(&cores, 20.0, 100.0, 296.0);
+            assert_eq!(rects.len(), count);
+            assert!(total_h > 0.0);
+
+            if count <= 12 {
+                // Single row
+                assert!((total_h - layout::CORE_ROW_HEIGHT).abs() < 1e-6);
+            } else {
+                // Multi-row (2 rows for 16 and 24)
+                assert!(total_h > layout::CORE_ROW_HEIGHT * 1.9);
+            }
+
+            // Every column stays cleanly inside `[20.0 .. 316.0]` and never overlaps horizontally in its row
+            for (i, r) in rects.iter().enumerate() {
+                assert!(
+                    r.column_rect.x >= 19.9 && r.column_rect.right() <= 316.5,
+                    "core {} out of bounds for count={}: {:?}",
+                    i,
+                    count,
+                    r.column_rect
+                );
+                if i > 0 && (rects[i - 1].column_rect.y - r.column_rect.y).abs() < 1.0 {
+                    assert!(
+                        rects[i - 1].column_rect.right() <= r.column_rect.x + 0.01,
+                        "horizontal overlap between core {} and {} for count={}",
+                        i - 1,
+                        i,
+                        count
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_thermal_color_stops_and_fill_ratio() {
+        assert_eq!(thermal_level(32.0), ThermalLevel::Cool);
+        assert_eq!(thermal_level(54.9), ThermalLevel::Cool);
+        assert_eq!(thermal_level(55.0), ThermalLevel::Warm);
+        assert_eq!(thermal_level(74.9), ThermalLevel::Warm);
+        assert_eq!(thermal_level(75.0), ThermalLevel::Hot);
+        assert_eq!(thermal_level(89.9), ThermalLevel::Hot);
+        assert_eq!(thermal_level(90.0), ThermalLevel::Critical);
+        assert_eq!(thermal_level(105.0), ThermalLevel::Critical);
+
+        assert!(thermal_fill_ratio(20.0) >= 0.06);
+        assert!(thermal_fill_ratio(62.5) > 0.45 && thermal_fill_ratio(62.5) < 0.55);
+        assert!((thermal_fill_ratio(110.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_dynamic_card_heights_respond_to_visibility_and_sensors() {
+        let mut snap = DashboardSnapshot::sample_apple_m4();
+        let cpu_full = card_height(CardKind::Cpu, &snap);
+        let therm_full = card_height(CardKind::Thermal, &snap);
+        let mem_full = card_height(CardKind::Memory, &snap);
+        let act_full = card_height(CardKind::Activity, &snap);
+
+        // Hiding charts shrinks CPU, Thermal, Memory, and Activity cards
+        snap.visibility.show_charts = false;
+        assert!(card_height(CardKind::Cpu, &snap) < cpu_full);
+        assert!(card_height(CardKind::Thermal, &snap) < therm_full);
+        assert!(card_height(CardKind::Memory, &snap) < mem_full);
+        assert!(card_height(CardKind::Activity, &snap) < act_full);
+
+        // Hiding per-core bars shrinks CPU card further
+        let cpu_no_chart = card_height(CardKind::Cpu, &snap);
+        snap.visibility.show_per_core = false;
+        assert!(card_height(CardKind::Cpu, &snap) < cpu_no_chart);
+
+        // Hiding whole sections drops height to 0
+        snap.visibility.show_thermals = false;
+        snap.visibility.show_memory = false;
+        snap.visibility.show_activity = false;
+        assert_eq!(card_height(CardKind::Thermal, &snap), 0.0);
+        assert_eq!(card_height(CardKind::Memory, &snap), 0.0);
+        assert_eq!(card_height(CardKind::Activity, &snap), 0.0);
+
+        // Thermal card scales cleanly with sensor count
+        snap.visibility.show_thermals = true;
+        snap.sensors.truncate(2);
+        let h_2 = card_height(CardKind::Thermal, &snap);
+        snap.sensors = DashboardSnapshot::sample_apple_m4().sensors; // 6 sensors (3 rows)
+        let h_6 = card_height(CardKind::Thermal, &snap);
+        assert!(h_6 > h_2);
+    }
+
+    #[test]
+    fn test_card_view_lifecycle_update_and_invalidate() {
+        let mut snap = DashboardSnapshot::sample_apple_m4();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(snap.clone()));
+
+        with_autorelease_pool(|| unsafe {
+            let cpu_view = create_card_view(CardKind::Cpu, std::sync::Arc::clone(&shared));
+            assert!(!cpu_view.is_null());
+            let initial_frame: NSRect = msg_send![cpu_view, frame];
+            assert!((initial_frame.size.width - CARD_WIDTH).abs() < 0.5);
+            assert!((initial_frame.size.height - card_height(CardKind::Cpu, &snap)).abs() < 0.5);
+
+            // Shrink by hiding charts and verify update_card_frame updates height cleanly
+            snap.visibility.show_charts = false;
+            *shared.lock().unwrap() = snap.clone();
+            update_card_frame(cpu_view, &snap);
+            invalidate_card_view(cpu_view);
+
+            let updated_frame: NSRect = msg_send![cpu_view, frame];
+            assert!(updated_frame.size.height < initial_frame.size.height);
+            assert!((updated_frame.size.height - card_height(CardKind::Cpu, &snap)).abs() < 0.5);
+        });
+    }
+
+    #[test]
+    fn test_autorelease_pool_and_menubar_widget_rendering() {
+        // Smoke-test repeated allocations inside autorelease pool (no crashes or leaks)
+        let snap = DashboardSnapshot::sample_apple_m4();
+        for _ in 0..20 {
+            with_autorelease_pool(|| unsafe {
+                let s = ns_string_auto("MacMon v2.0.0 49°C");
+                assert!(!s.is_null());
+                let font = ns_font(12.0, FONT_WEIGHT_MEDIUM, true);
+                assert!(!font.is_null());
+                let img = render_menubar_widget_image(
+                    &snap.history.cpu_load,
+                    snap.cpu_load_pct,
+                    snap.memory.ram_pct,
+                );
+                assert!(!img.is_null());
+                let is_template: objc::runtime::BOOL = msg_send![img, isTemplate];
+                assert_eq!(is_template, objc::runtime::YES);
+                let size: NSSize = msg_send![img, size];
+                assert!((size.width - MENUBAR_WIDGET_W).abs() < 0.1);
+                assert!((size.height - MENUBAR_WIDGET_H).abs() < 0.1);
+            });
+        }
+    }
+
+    #[test]
+    fn test_render_dark_and_light_dashboard_previews_png() {
+        let snap = DashboardSnapshot::sample_apple_m4();
+
+        // Save to env-specified directory if set, otherwise system temp dir
+        let out_dir = std::env::var("MACMON_PREVIEW_OUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("macmon_v2_graphics_previews"));
+
+        let dark_path = out_dir.join("dashboard_dark.png");
+        let light_path = out_dir.join("dashboard_light.png");
+        let widget_path = out_dir.join("menubar_widget.png");
+
+        render_dashboard_preview_png(&snap, true, &dark_path)
+            .expect("Dark Mode preview PNG should render cleanly");
+        render_dashboard_preview_png(&snap, false, &light_path)
+            .expect("Light Mode preview PNG should render cleanly");
+        render_menubar_widget_preview_png(
+            &snap.history.cpu_load,
+            snap.cpu_load_pct,
+            snap.memory.ram_pct,
+            &widget_path,
+        )
+        .expect("Menu bar widget preview PNG should render cleanly");
+
+        let dark_bytes = std::fs::read(&dark_path).expect("read dark PNG");
+        let light_bytes = std::fs::read(&light_path).expect("read light PNG");
+        let widget_bytes = std::fs::read(&widget_path).expect("read widget PNG");
+
+        // Verify valid PNG magic header and substantial non-empty image size
+        let png_magic = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        assert!(dark_bytes.starts_with(&png_magic));
+        assert!(light_bytes.starts_with(&png_magic));
+        assert!(widget_bytes.starts_with(&png_magic));
+        assert!(dark_bytes.len() > 10_000, "dark PNG unexpectedly small: {}", dark_bytes.len());
+        assert!(light_bytes.len() > 10_000, "light PNG unexpectedly small: {}", light_bytes.len());
+    }
+}
