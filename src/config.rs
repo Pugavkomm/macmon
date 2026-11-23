@@ -95,6 +95,8 @@ pub struct DropdownSections {
     pub show_memory: bool,
     #[serde(default = "default_true")]
     pub show_activity: bool,
+    #[serde(default = "default_true")]
+    pub show_processes: bool,
 }
 
 impl Default for DropdownSections {
@@ -105,8 +107,20 @@ impl Default for DropdownSections {
             show_thermals: true,
             show_memory: true,
             show_activity: true,
+            show_processes: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +136,8 @@ pub struct AppConfig {
     pub menubar: MenuBarConfig,
     #[serde(default)]
     pub sections: DropdownSections,
+    #[serde(default)]
+    pub hud: HudConfig,
 }
 
 impl Default for AppConfig {
@@ -132,6 +148,7 @@ impl Default for AppConfig {
             temp_unit: TempUnit::Celsius,
             menubar: MenuBarConfig::default(),
             sections: DropdownSections::default(),
+            hud: HudConfig::default(),
         }
     }
 }
@@ -190,6 +207,10 @@ mod tests {
         assert!(cfg.sections.show_thermals);
         assert!(cfg.sections.show_memory);
         assert!(cfg.sections.show_activity);
+        assert!(cfg.sections.show_processes);
+        assert!(!cfg.hud.enabled);
+        assert_eq!(cfg.hud.x, None);
+        assert_eq!(cfg.hud.y, None);
     }
 
     #[test]
@@ -224,6 +245,35 @@ mod tests {
         assert!(cfg.sections.show_thermals);
         assert!(cfg.sections.show_memory);
         assert!(cfg.sections.show_activity);
+        assert!(cfg.sections.show_processes);
+        assert!(!cfg.hud.enabled);
+    }
+
+    #[test]
+    fn test_v2_0_0_json_without_hud_or_processes_backward_compatibility() {
+        let v2_json = r#"{
+            "style": "Compact",
+            "interval_secs": 2,
+            "temp_unit": "Celsius",
+            "menubar": {
+                "show_temp": true,
+                "show_cpu_load": true,
+                "show_ram": true,
+                "show_swap": true,
+                "show_power": false,
+                "show_mini_graph": true
+            },
+            "sections": {
+                "show_charts": true,
+                "show_per_core": true,
+                "show_thermals": true,
+                "show_memory": true,
+                "show_activity": true
+            }
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(v2_json).expect("v2.0.0 JSON should parse");
+        assert!(cfg.sections.show_processes);
+        assert_eq!(cfg.hud, HudConfig::default());
     }
 
     #[test]
@@ -246,6 +296,12 @@ mod tests {
                 show_thermals: false,
                 show_memory: true,
                 show_activity: false,
+                show_processes: true,
+            },
+            hud: HudConfig {
+                enabled: true,
+                x: Some(1120),
+                y: Some(740),
             },
         };
 

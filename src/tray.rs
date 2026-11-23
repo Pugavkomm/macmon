@@ -2,12 +2,13 @@
 
 use crate::config::{AppConfig, DisplayStyle, TempUnit};
 use crate::graphics::{
-    self, ActivitySnapshot, CardKind, CoreSample, DashboardSnapshot, FanSample, MemorySnapshot,
-    RenderVisibility, SensorSample, TempScale, FONT_WEIGHT_REGULAR, ns_font, ns_string_auto,
-    with_autorelease_pool,
+    self, ActivitySnapshot, BatteryHealthSnapshot, CardKind, CoreSample, DashboardSnapshot,
+    FanSample, FloatingHud, MemorySnapshot, ProcessSample, RenderVisibility, SensorSample,
+    TempScale, FONT_WEIGHT_REGULAR, ns_font, ns_string_auto, with_autorelease_pool,
 };
 use crate::history::MetricsHistory;
 use crate::metrics::{FanInfo, SystemMetrics, TierInfo};
+use crate::processes::{format_mem_compact, ProcessSampler, TopProcesses};
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
 use std::ffi::c_void;
@@ -264,6 +265,7 @@ pub fn render_visibility_from_config(config: &AppConfig) -> RenderVisibility {
         show_thermals: config.sections.show_thermals,
         show_memory: config.sections.show_memory,
         show_activity: config.sections.show_activity,
+        show_processes: config.sections.show_processes,
     }
 }
 
@@ -354,6 +356,15 @@ pub fn sync_dashboard_snapshot(
         battery_percent: m.battery_percent,
         battery_charging: m.is_charging(),
         battery_plugged: m.is_plugged(),
+        battery_details: m.battery_details.map(|bd| BatteryHealthSnapshot {
+            health_pct: bd.health_pct,
+            cycle_count: bd.cycle_count,
+            time_to_empty_mins: bd.time_to_empty_mins,
+            time_to_full_mins: bd.time_to_full_mins,
+            adapter_watts: bd.adapter_watts,
+            net_power_w: bd.net_power_w,
+            fully_charged: bd.fully_charged,
+        }),
         disk_read_bps: m.disk_read_rate(),
         disk_write_bps: m.disk_write_rate(),
         net_in_bps: m.net_in_rate(),
@@ -396,6 +407,33 @@ pub fn sync_dashboard_snapshot(
 
     dst.visibility = render_visibility_from_config(config);
     dst.temp_scale = temp_scale_from_unit(config.temp_unit);
+}
+
+/// Synchronizes lazy top-process lists into `DashboardSnapshot` in-place.
+pub fn sync_dashboard_processes(
+    dst: &mut DashboardSnapshot,
+    procs: &TopProcesses,
+    warming_up: bool,
+) {
+    dst.top_cpu_processes.clear();
+    for p in &procs.top_cpu {
+        dst.top_cpu_processes.push(ProcessSample {
+            pid: p.pid,
+            name: p.name.clone(),
+            cpu_pct: p.cpu_pct,
+            mem_bytes: p.mem_bytes,
+        });
+    }
+    dst.top_ram_processes.clear();
+    for p in &procs.top_ram {
+        dst.top_ram_processes.push(ProcessSample {
+            pid: p.pid,
+            name: p.name.clone(),
+            cpu_pct: p.cpu_pct,
+            mem_bytes: p.mem_bytes,
+        });
+    }
+    dst.processes_warming_up = warming_up;
 }
 
 /// Builds a fresh `DashboardSnapshot` from `(&SystemMetrics, &MetricsHistory, &AppConfig)`.
@@ -575,6 +613,39 @@ pub fn format_clipboard_telemetry(m: &SystemMetrics, config: &AppConfig) -> Stri
                 None => String::new(),
             }
         ));
+        if let Some(bd) = m.battery_details {
+            let mut parts = Vec::new();
+            if let Some(h) = bd.health_pct {
+                parts.push(format!("Health: {:.1}%", h));
+            }
+            if let Some(cyc) = bd.cycle_count {
+                parts.push(format!("Cycles: {}", cyc));
+            }
+            if m.is_charging() {
+                if let Some(mins) = bd.time_to_full_mins {
+                    parts.push(format!(
+                        "{} to full",
+                        crate::battery::format_battery_duration(mins)
+                    ));
+                }
+            } else if !m.is_plugged() {
+                if let Some(mins) = bd.time_to_empty_mins {
+                    parts.push(format!(
+                        "{} left",
+                        crate::battery::format_battery_duration(mins)
+                    ));
+                }
+            }
+            if let Some(w) = bd.adapter_watts {
+                parts.push(format!("Adapter: {} W PD", w));
+            }
+            if let Some(net) = bd.net_power_w {
+                parts.push(format!("Net: {:+.1} W", net));
+            }
+            if !parts.is_empty() {
+                out.push_str(&format!("Battery Details: {}\n", parts.join(" | ")));
+            }
+        }
     } else {
         out.push_str("Battery: N/A (Desktop / AC)\n");
     }
@@ -591,6 +662,34 @@ pub fn format_clipboard_telemetry(m: &SystemMetrics, config: &AppConfig) -> Stri
         SystemMetrics::format_rate(m.net_out_rate())
     ));
 
+    out
+}
+
+/// Formats full clipboard telemetry including lazy top processes if collected.
+pub fn format_clipboard_telemetry_with_processes(
+    m: &SystemMetrics,
+    config: &AppConfig,
+    procs: &TopProcesses,
+) -> String {
+    let mut out = format_clipboard_telemetry(m, config);
+    if !procs.top_cpu.is_empty() {
+        let items: Vec<String> = procs
+            .top_cpu
+            .iter()
+            .take(5)
+            .map(|p| format!("{} ({:.1}%)", p.name, p.cpu_pct))
+            .collect();
+        out.push_str(&format!("Top CPU: {}\n", items.join(" | ")));
+    }
+    if !procs.top_ram.is_empty() {
+        let items: Vec<String> = procs
+            .top_ram
+            .iter()
+            .take(5)
+            .map(|p| format!("{} ({})", p.name, format_mem_compact(p.mem_bytes)))
+            .collect();
+        out.push_str(&format!("Top RAM: {}\n", items.join(" | ")));
+    }
     out
 }
 
@@ -611,6 +710,7 @@ pub const TAG_INTERVAL_5S: isize = 205;
 pub const TAG_COPY_STATS: isize = 301;
 pub const TAG_PURGE_MEMORY: isize = 302;
 pub const TAG_LAUNCH_AT_LOGIN: isize = 303;
+pub const TAG_TOGGLE_HUD: isize = 304;
 
 // Menu Bar Metric Toggles
 pub const TAG_MB_MINI_GRAPH: isize = 401;
@@ -626,6 +726,7 @@ pub const TAG_SEC_PER_CORE: isize = 502;
 pub const TAG_SEC_THERMALS: isize = 503;
 pub const TAG_SEC_MEMORY: isize = 504;
 pub const TAG_SEC_ACTIVITY: isize = 505;
+pub const TAG_SEC_PROCESSES: isize = 506;
 
 // Temperature Unit Toggles
 pub const TAG_TEMP_CELSIUS: isize = 601;
@@ -656,6 +757,8 @@ pub fn apply_config_action(config: &mut AppConfig, tag: isize) -> bool {
         TAG_SEC_THERMALS => config.sections.show_thermals = !config.sections.show_thermals,
         TAG_SEC_MEMORY => config.sections.show_memory = !config.sections.show_memory,
         TAG_SEC_ACTIVITY => config.sections.show_activity = !config.sections.show_activity,
+        TAG_SEC_PROCESSES => config.sections.show_processes = !config.sections.show_processes,
+        TAG_TOGGLE_HUD => config.hud.enabled = !config.hud.enabled,
 
         TAG_TEMP_CELSIUS => config.temp_unit = TempUnit::Celsius,
         TAG_TEMP_FAHRENHEIT => config.temp_unit = TempUnit::Fahrenheit,
@@ -669,14 +772,20 @@ pub fn apply_config_action(config: &mut AppConfig, tag: isize) -> bool {
 // Lazy Dropdown Rendering Coordinator (Testable & Zero-Work While Menu Closed)
 // ============================================================================
 
-/// Coordinates lazy dropdown snapshot synchronization so ZERO dropdown snapshot
-/// rebuilds or `NSView` repaints occur while the menu is closed.
+/// Coordinates lazy dropdown & HUD snapshot synchronization so ZERO dropdown snapshot
+/// rebuilds, `NSView` repaints, or process syscalls occur while the menu is closed.
 pub struct LazyRenderState {
     pub menu_is_open: AtomicBool,
+    pub hud_is_open: AtomicBool,
     pub needs_redraw: AtomicBool,
     pub dropdown_redraw_count: AtomicU64,
+    pub hud_redraw_count: AtomicU64,
+    pub process_sample_count: AtomicU64,
     pub history: MetricsHistory,
     pub latest_metrics: Option<SystemMetrics>,
+    pub process_sampler: ProcessSampler,
+    pub latest_processes: TopProcesses,
+    pub processes_warming_up: bool,
     pub shared_snapshot: Arc<Mutex<DashboardSnapshot>>,
 }
 
@@ -689,10 +798,16 @@ impl LazyRenderState {
 
         Self {
             menu_is_open: AtomicBool::new(false),
+            hud_is_open: AtomicBool::new(config.hud.enabled),
             needs_redraw: AtomicBool::new(true),
             dropdown_redraw_count: AtomicU64::new(0),
+            hud_redraw_count: AtomicU64::new(0),
+            process_sample_count: AtomicU64::new(0),
             history: MetricsHistory::new(),
             latest_metrics: None,
+            process_sampler: ProcessSampler::new(),
+            latest_processes: TopProcesses::default(),
+            processes_warming_up: false,
             shared_snapshot: Arc::new(Mutex::new(initial)),
         }
     }
@@ -701,57 +816,135 @@ impl LazyRenderState {
         self.menu_is_open.load(Ordering::SeqCst)
     }
 
+    pub fn is_hud_open(&self) -> bool {
+        self.hud_is_open.load(Ordering::SeqCst)
+    }
+
     pub fn dropdown_redraws(&self) -> u64 {
         self.dropdown_redraw_count.load(Ordering::SeqCst)
     }
 
-    /// Records a new metrics tick.
-    ///
-    /// Returns `true` ONLY when the menu is currently open and the caller must
-    /// update card frames and invalidate visible card `NSView`s. When closed,
-    /// performs ZERO snapshot rebuilds and returns `false`.
+    #[allow(dead_code)]
+    pub fn hud_redraws(&self) -> u64 {
+        self.hud_redraw_count.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub fn process_samples(&self) -> u64 {
+        self.process_sample_count.load(Ordering::SeqCst)
+    }
+
+    /// Records a new metrics tick and returns `true` if dropdown cards must redraw.
+    #[allow(dead_code)]
     pub fn on_metrics_tick(&mut self, m: SystemMetrics, config: &AppConfig) -> bool {
+        self.on_metrics_tick_with_hud(m, config).0
+    }
+
+    /// Records a new metrics tick and returns `(redraw_dropdown, redraw_hud)`.
+    ///
+    /// - When BOTH menu and HUD are closed: performs ZERO snapshot rebuilds and ZERO process syscalls.
+    /// - When ONLY HUD is open: syncs snapshot for HUD, performs ZERO dropdown redraws and ZERO process syscalls.
+    /// - When menu is open: samples processes lazily (if enabled) and syncs dropdown (+ HUD if open).
+    pub fn on_metrics_tick_with_hud(
+        &mut self,
+        m: SystemMetrics,
+        config: &AppConfig,
+    ) -> (bool, bool) {
         self.history.push(&m);
         self.latest_metrics = Some(m);
         self.needs_redraw.store(true, Ordering::SeqCst);
 
-        if self.is_menu_open() {
-            self.sync_snapshot_now(config);
-            true
+        let menu_open = self.is_menu_open();
+        let hud_open = self.is_hud_open();
+
+        if menu_open && config.sections.show_processes {
+            self.latest_processes = self.process_sampler.sample(5);
+            self.process_sample_count.fetch_add(1, Ordering::SeqCst);
+            self.processes_warming_up = !self.latest_processes.cpu_ready;
+        }
+
+        if menu_open || hud_open {
+            self.sync_snapshot_now(config, menu_open, hud_open);
+            (menu_open, hud_open)
         } else {
-            false
+            (false, false)
         }
     }
 
     /// Called when `NSMenuDelegate::menuWillOpen:` fires.
-    /// Marks menu open and immediately pushes the latest `DashboardSnapshot`.
+    /// Marks menu open, takes an immediate process snapshot if enabled, and pushes `DashboardSnapshot`.
     pub fn on_menu_will_open(&mut self, config: &AppConfig) -> bool {
         self.menu_is_open.store(true, Ordering::SeqCst);
-        if self.needs_redraw.load(Ordering::SeqCst) || self.dropdown_redraws() == 0 {
-            self.sync_snapshot_now(config);
+        let sampled_procs = if config.sections.show_processes {
+            self.latest_processes = self.process_sampler.sample(5);
+            self.process_sample_count.fetch_add(1, Ordering::SeqCst);
+            self.processes_warming_up = !self.latest_processes.cpu_ready;
+            true
+        } else {
+            self.processes_warming_up = false;
+            false
+        };
+
+        if self.needs_redraw.load(Ordering::SeqCst)
+            || self.dropdown_redraws() == 0
+            || sampled_procs
+        {
+            self.sync_snapshot_now(config, true, false);
             true
         } else {
             false
         }
+    }
+
+    /// Runs the quick 250ms post-open CPU delta sample ONLY if the menu is still open.
+    pub fn on_process_warmup_sample(&mut self, config: &AppConfig) -> bool {
+        if !self.is_menu_open() || !config.sections.show_processes {
+            return false;
+        }
+        self.latest_processes = self.process_sampler.sample(5);
+        self.process_sample_count.fetch_add(1, Ordering::SeqCst);
+        self.processes_warming_up = false;
+        self.sync_snapshot_now(config, true, self.is_hud_open());
+        true
     }
 
     /// Called when `NSMenuDelegate::menuDidClose:` fires.
+    /// Clears tracked process CPU history for zero idle memory/CPU overhead.
     pub fn on_menu_did_close(&mut self) {
         self.menu_is_open.store(false, Ordering::SeqCst);
+        self.process_sampler.clear();
+        self.processes_warming_up = false;
     }
 
-    /// Marks dropdown preferences dirty after a config change; syncs immediately only if open.
+    /// Updates HUD open state and syncs snapshot immediately when shown.
+    pub fn on_hud_visibility_changed(&mut self, visible: bool, config: &AppConfig) {
+        self.hud_is_open.store(visible, Ordering::SeqCst);
+        if visible {
+            self.sync_snapshot_now(config, false, true);
+        }
+    }
+
+    /// Marks dropdown/HUD preferences dirty after a config change; syncs immediately only if visible.
     pub fn on_config_changed(&mut self, config: &AppConfig) -> bool {
         self.needs_redraw.store(true, Ordering::SeqCst);
-        if self.is_menu_open() {
-            self.sync_snapshot_now(config);
-            true
+        let menu_open = self.is_menu_open();
+        let hud_open = self.is_hud_open();
+
+        if menu_open && config.sections.show_processes && self.process_sampler.is_cold() {
+            self.latest_processes = self.process_sampler.sample(5);
+            self.process_sample_count.fetch_add(1, Ordering::SeqCst);
+            self.processes_warming_up = !self.latest_processes.cpu_ready;
+        }
+
+        if menu_open || hud_open {
+            self.sync_snapshot_now(config, menu_open, hud_open);
+            menu_open
         } else {
             false
         }
     }
 
-    fn sync_snapshot_now(&mut self, config: &AppConfig) {
+    fn sync_snapshot_now(&mut self, config: &AppConfig, count_dropdown: bool, count_hud: bool) {
         let mut guard = match self.shared_snapshot.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -763,8 +956,14 @@ impl LazyRenderState {
             guard.visibility = render_visibility_from_config(config);
             guard.temp_scale = temp_scale_from_unit(config.temp_unit);
         }
+        sync_dashboard_processes(&mut guard, &self.latest_processes, self.processes_warming_up);
         self.needs_redraw.store(false, Ordering::SeqCst);
-        self.dropdown_redraw_count.fetch_add(1, Ordering::SeqCst);
+        if count_dropdown {
+            self.dropdown_redraw_count.fetch_add(1, Ordering::SeqCst);
+        }
+        if count_hud {
+            self.hud_redraw_count.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -781,13 +980,14 @@ pub struct TrayUi {
     pub menu: Id,
     pub _action_handler: Id,
 
-    // 5 graphical dashboard cards (indexed by CardKind 0..5)
-    pub card_items: [Id; 5],
-    pub card_views: [Id; 5],
+    // 6 graphical dashboard cards (indexed by CardKind 0..6)
+    pub card_items: [Id; 6],
+    pub card_views: [Id; 6],
 
     // Action items
     pub item_purge: Id,
     pub _item_copy_stats: Id,
+    pub item_toggle_hud: Id,
     pub item_launch_at_login: Id,
 
     // Display Style items
@@ -810,6 +1010,7 @@ pub struct TrayUi {
     pub item_sec_thermals: Id,
     pub item_sec_memory: Id,
     pub item_sec_activity: Id,
+    pub item_sec_processes: Id,
 
     // Temperature Unit items
     pub item_temp_celsius: Id,
@@ -821,7 +1022,8 @@ pub struct TrayUi {
     pub item_interval_3s: Id,
     pub item_interval_5s: Id,
 
-    // App state & lazy rendering state
+    // Floating HUD overlay & state
+    pub floating_hud: FloatingHud,
     pub config: AppConfig,
     pub render_state: LazyRenderState,
     menubar_cpu_scratch: Vec<f32>,
@@ -886,11 +1088,11 @@ impl TrayUi {
             let _: () = msg_send![menu, setAutoenablesItems: NO as BOOL];
             let _: () = msg_send![menu, setDelegate: handler];
 
-            // 3. Lazy render state + 5 custom native Retina NSView dashboard cards
+            // 3. Lazy render state + 6 custom native Retina NSView dashboard cards
             let render_state = LazyRenderState::new(&config);
             let vis = render_visibility_from_config(&config);
-            let mut card_items = [NIL; 5];
-            let mut card_views = [NIL; 5];
+            let mut card_items = [NIL; 6];
+            let mut card_views = [NIL; 6];
 
             for kind in CardKind::ALL {
                 let idx = kind.as_tag() as usize;
@@ -917,6 +1119,22 @@ impl TrayUi {
                 "📋 Copy Telemetry to Clipboard",
                 TAG_COPY_STATS,
             );
+            let item_toggle_hud = add_action_item(
+                menu,
+                handler,
+                "📌 Pin Floating HUD",
+                TAG_TOGGLE_HUD,
+            );
+
+            // Floating HUD overlay panel (non-activating translucent vibrancy)
+            let mut floating_hud = FloatingHud::new(
+                Arc::clone(&render_state.shared_snapshot),
+                on_hud_closed_from_panel,
+                on_hud_moved_from_panel,
+            );
+            if config.hud.enabled {
+                floating_hud.show((config.hud.x, config.hud.y));
+            }
 
             add_separator(menu);
 
@@ -988,6 +1206,12 @@ impl TrayUi {
                 "Power & Activity",
                 TAG_SEC_ACTIVITY,
             );
+            let item_sec_processes = add_action_item(
+                sections_menu,
+                handler,
+                "Top Processes",
+                TAG_SEC_PROCESSES,
+            );
 
             // 8. Temperature Unit Submenu
             let temp_menu = add_submenu(menu, "Temperature Unit");
@@ -1056,6 +1280,7 @@ impl TrayUi {
 
                 item_purge,
                 _item_copy_stats: item_copy_stats,
+                item_toggle_hud,
                 item_launch_at_login,
 
                 item_style_compact,
@@ -1075,6 +1300,7 @@ impl TrayUi {
                 item_sec_thermals,
                 item_sec_memory,
                 item_sec_activity,
+                item_sec_processes,
 
                 item_temp_celsius,
                 item_temp_fahrenheit,
@@ -1084,6 +1310,7 @@ impl TrayUi {
                 item_interval_3s,
                 item_interval_5s,
 
+                floating_hud,
                 config,
                 render_state,
                 menubar_cpu_scratch: Vec::with_capacity(crate::history::HISTORY_CAPACITY),
@@ -1098,13 +1325,17 @@ impl TrayUi {
     ///
     /// Always updates `MetricsHistory` and the compact menu bar status item.
     /// Only rebuilds `DashboardSnapshot` and invalidates dropdown `NSView` cards
-    /// when `menu_is_open` is `true` (strict lazy rendering).
+    /// when `menu_is_open` is `true` (and invalidates `FloatingHud` when `hud_is_open` is `true`).
     pub fn update_metrics(&mut self, m: SystemMetrics) {
         with_autorelease_pool(|| {
-            let should_redraw_dropdown = self.render_state.on_metrics_tick(m, &self.config);
+            let (redraw_dropdown, redraw_hud) =
+                self.render_state.on_metrics_tick_with_hud(m, &self.config);
             self.update_status_item();
-            if should_redraw_dropdown {
+            if redraw_dropdown {
                 self.refresh_visible_cards();
+            }
+            if redraw_hud {
+                self.floating_hud.invalidate();
             }
         });
     }
@@ -1174,6 +1405,26 @@ impl TrayUi {
             let _ = self.render_state.on_menu_will_open(&self.config);
             self.update_checkmarks();
             self.refresh_visible_cards();
+            if self.render_state.processes_warming_up && self.config.sections.show_processes {
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    dispatch_to_main(|| {
+                        if let Some(tray_arc) = SHARED_TRAY.get() {
+                            if let Ok(mut tray) = tray_arc.lock() {
+                                tray.handle_process_warmup_tick();
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    pub fn handle_process_warmup_tick(&mut self) {
+        with_autorelease_pool(|| {
+            if self.render_state.on_process_warmup_sample(&self.config) {
+                self.refresh_visible_cards();
+            }
         });
     }
 
@@ -1187,17 +1438,55 @@ impl TrayUi {
         }
         self.config.save();
         SHARED_INTERVAL_SECS.store(self.config.interval_secs.max(1), Ordering::SeqCst);
+
+        if tag == TAG_TOGGLE_HUD {
+            let show = self.config.hud.enabled;
+            self.render_state
+                .on_hud_visibility_changed(show, &self.config);
+            if show {
+                self.floating_hud.show((self.config.hud.x, self.config.hud.y));
+            } else {
+                self.floating_hud.hide();
+            }
+        }
+
         self.update_checkmarks();
         self.update_status_item();
         if self.render_state.on_config_changed(&self.config) {
             self.refresh_visible_cards();
+        }
+        if self.render_state.is_hud_open() {
+            self.floating_hud.invalidate();
+        }
+    }
+
+    pub fn handle_hud_closed_by_user(&mut self) {
+        if self.config.hud.enabled {
+            self.config.hud.enabled = false;
+            self.config.save();
+        }
+        self.render_state
+            .on_hud_visibility_changed(false, &self.config);
+        self.floating_hud.hide();
+        self.update_checkmarks();
+    }
+
+    pub fn handle_hud_moved(&mut self, x: i32, y: i32) {
+        if self.config.hud.x != Some(x) || self.config.hud.y != Some(y) {
+            self.config.hud.x = Some(x);
+            self.config.hud.y = Some(y);
+            self.config.save();
         }
     }
 
     pub fn copy_stats_to_clipboard(&self) {
         with_autorelease_pool(|| {
             if let Some(ref m) = self.render_state.latest_metrics {
-                let text = format_clipboard_telemetry(m, &self.config);
+                let text = format_clipboard_telemetry_with_processes(
+                    m,
+                    &self.config,
+                    &self.render_state.latest_processes,
+                );
                 unsafe {
                     let pb_cls = Class::get("NSPasteboard").expect("NSPasteboard");
                     let pb: Id = msg_send![pb_cls, generalPasteboard];
@@ -1294,6 +1583,10 @@ impl TrayUi {
             set_check(self.item_sec_thermals, sec.show_thermals);
             set_check(self.item_sec_memory, sec.show_memory);
             set_check(self.item_sec_activity, sec.show_activity);
+            set_check(self.item_sec_processes, sec.show_processes);
+
+            // HUD & Launch at login checkmarks
+            set_check(self.item_toggle_hud, self.config.hud.enabled);
 
             // Temperature unit checkmarks
             set_check(self.item_temp_celsius, self.config.temp_unit == TempUnit::Celsius);
@@ -1427,6 +1720,26 @@ fn register_action_handler_class() {
             );
         }
         decl.register();
+    });
+}
+
+fn on_hud_closed_from_panel() {
+    dispatch_to_main(|| {
+        if let Some(tray_arc) = SHARED_TRAY.get() {
+            if let Ok(mut tray) = tray_arc.lock() {
+                tray.handle_hud_closed_by_user();
+            }
+        }
+    });
+}
+
+fn on_hud_moved_from_panel(x: i32, y: i32) {
+    dispatch_to_main(move || {
+        if let Some(tray_arc) = SHARED_TRAY.get() {
+            if let Ok(mut tray) = tray_arc.lock() {
+                tray.handle_hud_moved(x, y);
+            }
+        }
     });
 }
 
@@ -1657,6 +1970,7 @@ mod tests {
             battery_percent: Some(88),
             battery_charging: Some(true),
             battery_plugged: Some(true),
+            battery_details: None,
             ram_used_bytes: 9 * 1024 * 1024 * 1024,
             ram_total_bytes: 16 * 1024 * 1024 * 1024,
             swap_used_bytes: 128 * 1024 * 1024,
@@ -1825,6 +2139,7 @@ mod tests {
             TAG_COPY_STATS,
             TAG_PURGE_MEMORY,
             TAG_LAUNCH_AT_LOGIN,
+            TAG_TOGGLE_HUD,
             TAG_MB_MINI_GRAPH,
             TAG_MB_TEMP,
             TAG_MB_CPU_LOAD,
@@ -1836,6 +2151,7 @@ mod tests {
             TAG_SEC_THERMALS,
             TAG_SEC_MEMORY,
             TAG_SEC_ACTIVITY,
+            TAG_SEC_PROCESSES,
             TAG_TEMP_CELSIUS,
             TAG_TEMP_FAHRENHEIT,
         ];
@@ -1887,6 +2203,13 @@ mod tests {
         assert!(!cfg.sections.show_memory);
         assert!(apply_config_action(&mut cfg, TAG_SEC_ACTIVITY));
         assert!(!cfg.sections.show_activity);
+        assert!(apply_config_action(&mut cfg, TAG_SEC_PROCESSES));
+        assert!(!cfg.sections.show_processes);
+
+        // Floating HUD toggle
+        assert!(!cfg.hud.enabled);
+        assert!(apply_config_action(&mut cfg, TAG_TOGGLE_HUD));
+        assert!(cfg.hud.enabled);
 
         // Unknown tag ignored
         assert!(!apply_config_action(&mut cfg, 9999));
@@ -2004,5 +2327,40 @@ mod tests {
         assert!(text_f.contains("115.7 °F")); // 46.5 * 9/5 + 32 = 115.7
         assert!(text_f.contains("129.2 °F")); // 54.0 * 9/5 + 32 = 129.2
         assert!(!text_f.contains("°C"));
+    }
+
+    #[test]
+    fn test_lazy_process_sampling_and_hud_redraw_isolation() {
+        let mut cfg = AppConfig::default();
+        let mut state = LazyRenderState::new(&cfg);
+
+        // 1. Both menu and HUD closed -> 0 process syscalls, 0 dropdown redraws, 0 HUD redraws
+        for _ in 0..5 {
+            let (dd, hud) = state.on_metrics_tick_with_hud(sample_rich_metrics(), &cfg);
+            assert!(!dd && !hud);
+        }
+        assert_eq!(state.process_samples(), 0);
+        assert_eq!(state.dropdown_redraws(), 0);
+        assert_eq!(state.hud_redraws(), 0);
+
+        // 2. Pin Floating HUD while menu remains closed -> HUD redraws on ticks, ZERO dropdown/process work!
+        cfg.hud.enabled = true;
+        state.on_hud_visibility_changed(true, &cfg);
+        assert_eq!(state.hud_redraws(), 1);
+        for _ in 0..4 {
+            let (dd, hud) = state.on_metrics_tick_with_hud(sample_rich_metrics(), &cfg);
+            assert!(!dd);
+            assert!(hud);
+        }
+        assert_eq!(state.process_samples(), 0);
+        assert_eq!(state.dropdown_redraws(), 0);
+        assert_eq!(state.hud_redraws(), 5);
+
+        // 3. Open menu -> lazy process sampling activates; close menu -> sampler clears!
+        assert!(state.on_menu_will_open(&cfg));
+        assert_eq!(state.process_samples(), 1);
+        assert!(!state.process_sampler.is_cold());
+        state.on_menu_did_close();
+        assert!(state.process_sampler.is_cold());
     }
 }

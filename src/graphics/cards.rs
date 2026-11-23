@@ -6,15 +6,17 @@
 use super::layout::{
     card_height, compute_core_bar_layout, compute_memory_segments, compute_power_range,
     compute_rate_range, compute_temp_range, normalize_series, pressure_level, thermal_fill_ratio,
-    thermal_level, ChartRange, Point, PressureLevel, Rect, ThermalLevel, ACTIVITY_HW_ROW_H,
-    ACTIVITY_IO_GAP, ACTIVITY_IO_ROW_H, ACTIVITY_POWER_SPARK_H, ACTIVITY_RAILS_H, CARD_OUTER_X,
-    CARD_OUTER_Y, CARD_PAD_X, CARD_PAD_Y, CARD_WIDTH, CONTENT_X, CPU_CHART_BOX_H,
-    CPU_FALLBACK_BAR_H, CPU_PER_CORE_HEADER_H, LEGEND_ROW_H, MAX_DISPLAYED_SENSORS, MEM_BAR_H,
-    MEM_CHART_BOX_H, MEM_LEGEND_H, MEM_SWAP_ROW_H, SECTION_HEADER_H, SENSOR_FALLBACK_H,
-    SENSOR_ROW_GAP, SENSOR_ROW_H, THERMAL_CHART_BOX_H,
+    thermal_level, ChartRange, Point, PressureLevel, Rect, ThermalLevel, ACTIVITY_BAT_HEALTH_H,
+    ACTIVITY_HW_ROW_H, ACTIVITY_IO_GAP, ACTIVITY_IO_ROW_H, ACTIVITY_POWER_SPARK_H,
+    ACTIVITY_RAILS_H, CARD_OUTER_X, CARD_OUTER_Y, CARD_PAD_X, CARD_PAD_Y, CARD_WIDTH, CONTENT_X,
+    CPU_CHART_BOX_H, CPU_FALLBACK_BAR_H, CPU_PER_CORE_HEADER_H, LEGEND_ROW_H,
+    MAX_DISPLAYED_PROCESSES, MAX_DISPLAYED_SENSORS, MEM_BAR_H, MEM_CHART_BOX_H, MEM_LEGEND_H,
+    MEM_SWAP_ROW_H, PROCESS_ROW_GAP, PROCESS_ROW_H, PROCESS_SUBHEADER_H, SECTION_HEADER_H,
+    SENSOR_FALLBACK_H, SENSOR_ROW_GAP, SENSOR_ROW_H, THERMAL_CHART_BOX_H,
 };
 use super::model::{
-    format_rate_compact, format_swap_mb, format_uptime, CardKind, DashboardSnapshot,
+    format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
+    CardKind, DashboardSnapshot,
 };
 use super::objc_helpers::{
     clip_rounded_rect, draw_area_series, draw_circle_dot, draw_line, draw_line_series,
@@ -236,6 +238,7 @@ pub(crate) unsafe fn draw_card(
             CardKind::Thermal => draw_thermal_card(s, wl, view_h, c),
             CardKind::Memory => draw_memory_card(s, wl, view_h, c),
             CardKind::Activity => draw_activity_card(s, wl, view_h, c),
+            CardKind::Processes => draw_processes_card(s, wl, view_h, c),
         }
     }
 }
@@ -1260,7 +1263,91 @@ unsafe fn draw_activity_card(
             c.secondary_label,
             TextAlign::Right,
         );
-        y += ACTIVITY_HW_ROW_H + 6.0;
+        y += ACTIVITY_HW_ROW_H;
+
+        // 3b. Extended Battery Health & USB-PD Charging Sub-Row
+        if let Some(ref bd) = act.battery_details {
+            y += 5.0;
+            let bar_rect = Rect::new(CONTENT_X, y, wl.content_w, ACTIVITY_BAT_HEALTH_H);
+            fill_and_stroke_rounded_rect(
+                bar_rect,
+                4.5,
+                c.chart_bg,
+                ThemeColors::with_alpha(c.label, 0.08),
+                0.5,
+            );
+
+            let sub_font = ns_font(8.5, FONT_WEIGHT_MEDIUM, true);
+            let health_dot = match bd.health_pct {
+                Some(h) if h < 75.0 => c.red,
+                Some(h) if h < 85.0 => c.orange,
+                _ => c.green,
+            };
+            draw_circle_dot(CONTENT_X + 7.5, y + ACTIVITY_BAT_HEALTH_H * 0.5, 2.3, health_dot);
+
+            let mut left_parts = Vec::new();
+            if let Some(h) = bd.health_pct {
+                left_parts.push(format!("Health {:.0}%", h));
+            }
+            if let Some(cyc) = bd.cycle_count {
+                left_parts.push(format!("{} cyc", cyc));
+            }
+            if left_parts.is_empty() {
+                left_parts.push("Smart Battery".to_string());
+            }
+            let left_str = left_parts.join(" • ");
+            draw_text(
+                &left_str,
+                Rect::new(
+                    CONTENT_X + 13.0,
+                    y + 3.5,
+                    wl.content_w * 0.48 - 13.0,
+                    12.0,
+                ),
+                sub_font,
+                c.secondary_label,
+                TextAlign::Left,
+            );
+
+            let mut right_parts = Vec::new();
+            if act.battery_charging {
+                if let Some(mins) = bd.time_to_full_mins {
+                    right_parts.push(format!("{} to full", format_minutes_short(mins)));
+                }
+            } else if !act.battery_plugged {
+                if let Some(mins) = bd.time_to_empty_mins {
+                    right_parts.push(format!("{} left", format_minutes_short(mins)));
+                }
+            } else if bd.fully_charged {
+                right_parts.push("Full".to_string());
+            }
+            if let Some(w) = bd.adapter_watts {
+                right_parts.push(format!("{}W PD", w));
+            }
+            if let Some(net_w) = bd.net_power_w {
+                if net_w.abs() >= 0.3 {
+                    right_parts.push(format!("{:+.1}W", net_w));
+                }
+            }
+            let right_str = right_parts.join(" • ");
+            if !right_str.is_empty() {
+                draw_text(
+                    &right_str,
+                    Rect::new(
+                        CONTENT_X + wl.content_w * 0.45,
+                        y + 3.5,
+                        wl.content_w * 0.55 - 6.0,
+                        12.0,
+                    ),
+                    sub_font,
+                    c.label,
+                    TextAlign::Right,
+                );
+            }
+
+            y += ACTIVITY_BAT_HEALTH_H;
+        }
+        y += 6.0;
 
         // 4. Disk I/O Row + Compact Mini-Sparkline
         draw_io_sparkline_row(
@@ -1390,6 +1477,197 @@ unsafe fn draw_io_sparkline_row(
             if !primary_series.is_empty() {
                 let pts = normalize_series(primary_series, plot, range);
                 draw_area_series(&pts, plot.bottom(), primary_color, 1.35, 0.24, 0.02);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Card 6 — Lazy Top Processes (CPU & RAM)
+// ============================================================================
+
+unsafe fn draw_processes_card(
+    s: &DashboardSnapshot,
+    wl: CardWidthLayout,
+    view_h: f64,
+    c: &ThemeColors,
+) {
+    unsafe {
+        draw_card_surface(wl, view_h, c);
+
+        let mut y = CARD_OUTER_Y + CARD_PAD_Y;
+        let header_font = ns_font(9.5, FONT_WEIGHT_BOLD, false);
+        let summary_font = ns_font(9.5, FONT_WEIGHT_SEMIBOLD, true);
+
+        draw_text(
+            "TOP PROCESSES",
+            Rect::new(CONTENT_X, y, 130.0, SECTION_HEADER_H),
+            header_font,
+            c.secondary_label,
+            TextAlign::Left,
+        );
+        draw_text(
+            "CPU  •  MEMORY",
+            Rect::new(
+                CONTENT_X + 130.0,
+                y - 0.5,
+                wl.content_w - 130.0,
+                SECTION_HEADER_H,
+            ),
+            summary_font,
+            c.tertiary_label,
+            TextAlign::Right,
+        );
+        y += SECTION_HEADER_H + 5.0;
+
+        let col_gap = 10.0;
+        let col_w = (wl.content_w - col_gap) * 0.5;
+        let left_x = CONTENT_X;
+        let right_x = CONTENT_X + col_w + col_gap;
+
+        // Subtle center column divider
+        let mid_x = CONTENT_X + col_w + col_gap * 0.5;
+        let bottom_y = (view_h - CARD_OUTER_Y - CARD_PAD_Y).max(y + 12.0);
+        draw_line(
+            Point { x: mid_x, y },
+            Point { x: mid_x, y: bottom_y },
+            0.5,
+            c.grid_line,
+            false,
+        );
+
+        let sub_font = ns_font(7.5, FONT_WEIGHT_BOLD, false);
+        draw_text(
+            "TOP CPU",
+            Rect::new(left_x, y, col_w, PROCESS_SUBHEADER_H),
+            sub_font,
+            c.tertiary_label,
+            TextAlign::Left,
+        );
+        draw_text(
+            "TOP RAM",
+            Rect::new(right_x, y, col_w, PROCESS_SUBHEADER_H),
+            sub_font,
+            c.tertiary_label,
+            TextAlign::Left,
+        );
+        y += PROCESS_SUBHEADER_H + 3.0;
+
+        let name_font = ns_font(9.0, FONT_WEIGHT_MEDIUM, false);
+        let val_font = ns_font(8.5, FONT_WEIGHT_SEMIBOLD, true);
+
+        let max_cpu = s
+            .top_cpu_processes
+            .iter()
+            .take(MAX_DISPLAYED_PROCESSES)
+            .map(|p| p.cpu_pct)
+            .fold(100.0_f32, f32::max)
+            .max(1.0);
+
+        if s.top_cpu_processes.is_empty() {
+            let msg = if s.processes_warming_up {
+                "Sampling CPU…"
+            } else {
+                "No CPU data"
+            };
+            draw_text(
+                msg,
+                Rect::new(left_x, y + 1.0, col_w, PROCESS_ROW_H),
+                name_font,
+                c.tertiary_label,
+                TextAlign::Left,
+            );
+        } else {
+            for (i, proc_item) in s
+                .top_cpu_processes
+                .iter()
+                .take(MAX_DISPLAYED_PROCESSES)
+                .enumerate()
+            {
+                let ry = y + i as f64 * (PROCESS_ROW_H + PROCESS_ROW_GAP);
+                let ratio = (proc_item.cpu_pct / max_cpu).clamp(0.05, 1.0) as f64;
+                let bar_col = if proc_item.cpu_pct >= 80.0 {
+                    c.orange
+                } else {
+                    c.blue
+                };
+                fill_rounded_rect(
+                    Rect::new(left_x, ry, col_w * ratio, PROCESS_ROW_H),
+                    3.0,
+                    ThemeColors::with_alpha(bar_col, 0.16),
+                );
+
+                let val_w = 38.0;
+                let pct_str = if proc_item.cpu_pct >= 100.0 {
+                    format!("{:.0}%", proc_item.cpu_pct.round())
+                } else {
+                    format!("{:.1}%", proc_item.cpu_pct)
+                };
+                draw_text(
+                    &proc_item.name,
+                    Rect::new(left_x + 4.0, ry + 1.5, col_w - val_w - 6.0, 11.5),
+                    name_font,
+                    c.label,
+                    TextAlign::Left,
+                );
+                draw_text(
+                    &pct_str,
+                    Rect::new(left_x + col_w - val_w - 2.0, ry + 1.5, val_w, 11.5),
+                    val_font,
+                    c.secondary_label,
+                    TextAlign::Right,
+                );
+            }
+        }
+
+        let max_mem = s
+            .top_ram_processes
+            .iter()
+            .take(MAX_DISPLAYED_PROCESSES)
+            .map(|p| p.mem_bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1) as f64;
+
+        if s.top_ram_processes.is_empty() {
+            draw_text(
+                "No memory data",
+                Rect::new(right_x, y + 1.0, col_w, PROCESS_ROW_H),
+                name_font,
+                c.tertiary_label,
+                TextAlign::Left,
+            );
+        } else {
+            for (i, proc_item) in s
+                .top_ram_processes
+                .iter()
+                .take(MAX_DISPLAYED_PROCESSES)
+                .enumerate()
+            {
+                let ry = y + i as f64 * (PROCESS_ROW_H + PROCESS_ROW_GAP);
+                let ratio = (proc_item.mem_bytes as f64 / max_mem).clamp(0.05, 1.0);
+                fill_rounded_rect(
+                    Rect::new(right_x, ry, col_w * ratio, PROCESS_ROW_H),
+                    3.0,
+                    ThemeColors::with_alpha(c.purple, 0.16),
+                );
+
+                let val_w = 36.0;
+                let mem_str = format_mem_short(proc_item.mem_bytes);
+                draw_text(
+                    &proc_item.name,
+                    Rect::new(right_x + 4.0, ry + 1.5, col_w - val_w - 6.0, 11.5),
+                    name_font,
+                    c.label,
+                    TextAlign::Left,
+                );
+                draw_text(
+                    &mem_str,
+                    Rect::new(right_x + col_w - val_w - 2.0, ry + 1.5, val_w, 11.5),
+                    val_font,
+                    c.secondary_label,
+                    TextAlign::Right,
+                );
             }
         }
     }

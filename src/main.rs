@@ -3,10 +3,12 @@
 extern crate objc;
 
 mod autostart;
+mod battery;
 mod config;
 mod graphics;
 mod history;
 mod metrics;
+mod processes;
 mod purge;
 mod tray;
 
@@ -221,6 +223,45 @@ fn print_once() {
             None => String::new(),
         };
         println!("Battery:         {}% ({}{})", pct, charging_str, dc_str);
+        if let Some(bd) = m.battery_details {
+            let mut detail_parts = Vec::new();
+            if let Some(h) = bd.health_pct {
+                detail_parts.push(format!("Health {:.1}%", h));
+            }
+            if let Some(cyc) = bd.cycle_count {
+                if let Some(max_cyc) = bd.design_cycle_count {
+                    detail_parts.push(format!("Cycles {}/{}", cyc, max_cyc));
+                } else {
+                    detail_parts.push(format!("Cycles {}", cyc));
+                }
+            }
+            if m.is_charging() {
+                if let Some(mins) = bd.time_to_full_mins {
+                    detail_parts.push(format!(
+                        "{} to full",
+                        battery::format_battery_duration(mins)
+                    ));
+                }
+            } else if !m.is_plugged() {
+                if let Some(mins) = bd.time_to_empty_mins {
+                    detail_parts.push(format!(
+                        "{} remaining",
+                        battery::format_battery_duration(mins)
+                    ));
+                }
+            } else if bd.fully_charged {
+                detail_parts.push("Fully Charged".to_string());
+            }
+            if let Some(w) = bd.adapter_watts {
+                detail_parts.push(format!("Adapter {} W PD", w));
+            }
+            if let Some(net) = bd.net_power_w {
+                detail_parts.push(format!("Net {:+.1} W", net));
+            }
+            if !detail_parts.is_empty() {
+                println!("  └─ Details:    {}", detail_parts.join(" | "));
+            }
+        }
     } else if m.is_plugged() {
         println!("Power Source:    AC Power");
     } else {
@@ -246,6 +287,27 @@ fn print_once() {
         .map(SystemMetrics::format_rate)
         .unwrap_or_else(|| "0 B/s".into());
     println!("Disk I/O:        R: {} | W: {}", disk_r_str, disk_w_str);
+
+    // Top Processes
+    let mut proc_sampler = processes::ProcessSampler::new();
+    let procs = proc_sampler.sample_blocking(250, 5);
+    println!("\n[TOP PROCESSES]");
+    if procs.top_cpu.is_empty() {
+        println!("Top CPU:         Unavailable");
+    } else {
+        println!("Top CPU:");
+        for p in &procs.top_cpu {
+            println!("  └─ {:<22} {:>5.1}%  ({})", p.name, p.cpu_pct, processes::format_mem_compact(p.mem_bytes));
+        }
+    }
+    if procs.top_ram.is_empty() {
+        println!("Top RAM:         Unavailable");
+    } else {
+        println!("Top RAM:");
+        for p in &procs.top_ram {
+            println!("  └─ {:<22} {:>6}", p.name, processes::format_mem_compact(p.mem_bytes));
+        }
+    }
 
     println!("======================================\n");
 }
@@ -337,7 +399,11 @@ fn run_render_preview(out_dir: &Path) -> Result<(), String> {
 
     let snapshot = if !live.all_cores().is_empty() && live.cpu_temp.is_some() {
         let hist = seed_history_from_live(&live);
-        build_dashboard_snapshot(&live, &hist, &cfg)
+        let mut s = build_dashboard_snapshot(&live, &hist, &cfg);
+        let mut ps = processes::ProcessSampler::new();
+        let procs = ps.sample_blocking(250, 5);
+        tray::sync_dashboard_processes(&mut s, &procs, false);
+        s
     } else {
         // Fallback when IOReport/SMC is unavailable (e.g. sandboxed CI):
         // use realistic Apple M4 reference snapshot enriched with real host identity where available.
@@ -357,13 +423,19 @@ fn run_render_preview(out_dir: &Path) -> Result<(), String> {
 
     let dark_path = out_dir.join("preview_dark.png");
     let light_path = out_dir.join("preview_light.png");
+    let hud_dark_path = out_dir.join("preview_hud_dark.png");
+    let hud_light_path = out_dir.join("preview_hud_light.png");
 
     graphics::render_dashboard_preview_png(&snapshot, true, &dark_path)?;
     graphics::render_dashboard_preview_png(&snapshot, false, &light_path)?;
+    graphics::render_hud_preview_png(&snapshot, true, &hud_dark_path)?;
+    graphics::render_hud_preview_png(&snapshot, false, &hud_light_path)?;
 
     println!("Rendered MacMon v{} previews:", env!("CARGO_PKG_VERSION"));
-    println!("  Dark:  {}", dark_path.display());
-    println!("  Light: {}", light_path.display());
+    println!("  Dark:      {}", dark_path.display());
+    println!("  Light:     {}", light_path.display());
+    println!("  HUD Dark:  {}", hud_dark_path.display());
+    println!("  HUD Light: {}", hud_light_path.display());
     Ok(())
 }
 

@@ -450,8 +450,15 @@ pub const MEM_CHART_BOX_H: f64 = 48.0;
 pub const ACTIVITY_RAILS_H: f64 = 28.0;
 pub const ACTIVITY_POWER_SPARK_H: f64 = 32.0;
 pub const ACTIVITY_HW_ROW_H: f64 = 17.0;
+pub const ACTIVITY_BAT_HEALTH_H: f64 = 19.0;
 pub const ACTIVITY_IO_ROW_H: f64 = 24.0;
 pub const ACTIVITY_IO_GAP: f64 = 5.0;
+
+// Top Processes card internal geometry
+pub const PROCESS_SUBHEADER_H: f64 = 11.0;
+pub const PROCESS_ROW_H: f64 = 14.5;
+pub const PROCESS_ROW_GAP: f64 = 2.0;
+pub const MAX_DISPLAYED_PROCESSES: usize = 5;
 
 /// Computes the exact required height (in points) for any card given visibility & data counts.
 pub fn card_height(kind: CardKind, snapshot: &DashboardSnapshot) -> f64 {
@@ -523,12 +530,26 @@ pub fn card_height(kind: CardKind, snapshot: &DashboardSnapshot) -> f64 {
             if vis.show_charts {
                 h += 6.0 + ACTIVITY_POWER_SPARK_H;
             }
-            h += 7.0
-                + ACTIVITY_HW_ROW_H
-                + 6.0
-                + ACTIVITY_IO_ROW_H
-                + ACTIVITY_IO_GAP
-                + ACTIVITY_IO_ROW_H;
+            h += 7.0 + ACTIVITY_HW_ROW_H;
+            if snapshot.activity.battery_details.is_some() {
+                h += 5.0 + ACTIVITY_BAT_HEALTH_H;
+            }
+            h += 6.0 + ACTIVITY_IO_ROW_H + ACTIVITY_IO_GAP + ACTIVITY_IO_ROW_H;
+            h.ceil()
+        }
+
+        CardKind::Processes => {
+            if !vis.show_processes {
+                return 0.0;
+            }
+            let rows = snapshot
+                .top_cpu_processes
+                .len()
+                .max(snapshot.top_ram_processes.len())
+                .clamp(1, MAX_DISPLAYED_PROCESSES);
+            let rows_h =
+                rows as f64 * PROCESS_ROW_H + (rows.saturating_sub(1) as f64) * PROCESS_ROW_GAP;
+            let h = vertical_chrome + SECTION_HEADER_H + 5.0 + PROCESS_SUBHEADER_H + 3.0 + rows_h;
             h.ceil()
         }
     }

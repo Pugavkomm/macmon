@@ -46,6 +46,7 @@ pub struct RenderVisibility {
     pub show_thermals: bool,
     pub show_memory: bool,
     pub show_activity: bool,
+    pub show_processes: bool,
 }
 
 impl Default for RenderVisibility {
@@ -56,6 +57,7 @@ impl Default for RenderVisibility {
             show_thermals: true,
             show_memory: true,
             show_activity: true,
+            show_processes: true,
         }
     }
 }
@@ -137,6 +139,27 @@ pub struct MemorySnapshot {
     pub gpu_vram_alloc_gb: Option<f64>,
 }
 
+/// Individual process telemetry sample for the Top Processes card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessSample {
+    pub pid: i32,
+    pub name: String,
+    pub cpu_pct: f32,
+    pub mem_bytes: u64,
+}
+
+/// Extended battery health & USB-PD charging details.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BatteryHealthSnapshot {
+    pub health_pct: Option<f32>,
+    pub cycle_count: Option<u32>,
+    pub time_to_empty_mins: Option<u32>,
+    pub time_to_full_mins: Option<u32>,
+    pub adapter_watts: Option<u32>,
+    pub net_power_w: Option<f32>,
+    pub fully_charged: bool,
+}
+
 /// Power rails, fans, battery, disk, and network telemetry.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActivitySnapshot {
@@ -151,13 +174,14 @@ pub struct ActivitySnapshot {
     pub battery_percent: Option<u8>,
     pub battery_charging: bool,
     pub battery_plugged: bool,
+    pub battery_details: Option<BatteryHealthSnapshot>,
     pub disk_read_bps: u64,
     pub disk_write_bps: u64,
     pub net_in_bps: u64,
     pub net_out_bps: u64,
 }
 
-/// Complete rendering snapshot for all 5 native AppKit dashboard cards.
+/// Complete rendering snapshot for all native AppKit dashboard cards and HUD.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DashboardSnapshot {
     pub app_version: String,
@@ -180,6 +204,11 @@ pub struct DashboardSnapshot {
     // Memory & Activity
     pub memory: MemorySnapshot,
     pub activity: ActivitySnapshot,
+
+    // Lazy Top Processes
+    pub top_cpu_processes: Vec<ProcessSample>,
+    pub top_ram_processes: Vec<ProcessSample>,
+    pub processes_warming_up: bool,
 
     // Rolling histories
     pub history: HistorySeries,
@@ -206,6 +235,9 @@ impl Default for DashboardSnapshot {
             sensors: Vec::new(),
             memory: MemorySnapshot::default(),
             activity: ActivitySnapshot::default(),
+            top_cpu_processes: Vec::new(),
+            top_ram_processes: Vec::new(),
+            processes_warming_up: false,
             history: HistorySeries::default(),
             visibility: RenderVisibility::default(),
             temp_scale: TempScale::Celsius,
@@ -213,7 +245,7 @@ impl Default for DashboardSnapshot {
     }
 }
 
-/// Identifies each of the 5 custom `NSView` dashboard cards.
+/// Identifies each of the 6 custom `NSView` dashboard cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(isize)]
 pub enum CardKind {
@@ -222,15 +254,17 @@ pub enum CardKind {
     Thermal = 2,
     Memory = 3,
     Activity = 4,
+    Processes = 5,
 }
 
 impl CardKind {
-    pub const ALL: [CardKind; 5] = [
+    pub const ALL: [CardKind; 6] = [
         CardKind::Header,
         CardKind::Cpu,
         CardKind::Thermal,
         CardKind::Memory,
         CardKind::Activity,
+        CardKind::Processes,
     ];
 
     pub fn as_tag(self) -> isize {
@@ -244,6 +278,7 @@ impl CardKind {
             2 => Some(CardKind::Thermal),
             3 => Some(CardKind::Memory),
             4 => Some(CardKind::Activity),
+            5 => Some(CardKind::Processes),
             _ => None,
         }
     }
@@ -254,7 +289,35 @@ impl CardKind {
             CardKind::Thermal => vis.show_thermals,
             CardKind::Memory => vis.show_memory,
             CardKind::Activity => vis.show_activity,
+            CardKind::Processes => vis.show_processes,
         }
+    }
+}
+
+/// Formats resident memory bytes compactly (`"2.4G"`, `"420M"`, `"12M"`).
+pub fn format_mem_short(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1}G", b / GB)
+    } else if b >= MB {
+        format!("{:.0}M", (b / MB).round())
+    } else if bytes >= 1024 {
+        format!("{}K", bytes / 1024)
+    } else {
+        format!("{}B", bytes)
+    }
+}
+
+/// Formats minutes duration compactly (`"4h 41m"`, `"45m"`).
+pub fn format_minutes_short(mins: u32) -> String {
+    let h = mins / 60;
+    let m = mins % 60;
+    if h > 0 {
+        format!("{}h {}m", h, m)
+    } else {
+        format!("{}m", m)
     }
 }
 
@@ -426,11 +489,35 @@ impl DashboardSnapshot {
                 battery_percent: Some(88),
                 battery_charging: true,
                 battery_plugged: true,
+                battery_details: Some(BatteryHealthSnapshot {
+                    health_pct: Some(95.2),
+                    cycle_count: Some(133),
+                    time_to_empty_mins: Some(281),
+                    time_to_full_mins: Some(38),
+                    adapter_watts: Some(50),
+                    net_power_w: Some(18.4),
+                    fully_charged: false,
+                }),
                 disk_read_bps: 24_800_000,
                 disk_write_bps: 8_400_000,
                 net_in_bps: 14_200_000,
                 net_out_bps: 1_850_000,
             },
+            top_cpu_processes: vec![
+                ProcessSample { pid: 412, name: "ollama".into(), cpu_pct: 64.2, mem_bytes: 2_899_102_924 },
+                ProcessSample { pid: 184, name: "WindowServer".into(), cpu_pct: 22.8, mem_bytes: 612_368_384 },
+                ProcessSample { pid: 901, name: "rustc".into(), cpu_pct: 18.4, mem_bytes: 964_689_920 },
+                ProcessSample { pid: 615, name: "Safari".into(), cpu_pct: 7.3, mem_bytes: 1_181_116_006 },
+                ProcessSample { pid: 310, name: "Finder".into(), cpu_pct: 2.1, mem_bytes: 199_229_440 },
+            ],
+            top_ram_processes: vec![
+                ProcessSample { pid: 412, name: "ollama".into(), cpu_pct: 64.2, mem_bytes: 2_899_102_924 },
+                ProcessSample { pid: 615, name: "Safari".into(), cpu_pct: 7.3, mem_bytes: 1_181_116_006 },
+                ProcessSample { pid: 901, name: "rustc".into(), cpu_pct: 18.4, mem_bytes: 964_689_920 },
+                ProcessSample { pid: 184, name: "WindowServer".into(), cpu_pct: 22.8, mem_bytes: 612_368_384 },
+                ProcessSample { pid: 720, name: "Docker".into(), cpu_pct: 1.8, mem_bytes: 545_259_520 },
+            ],
+            processes_warming_up: false,
             history: HistorySeries {
                 cpu_load,
                 p_core_load,

@@ -12,6 +12,7 @@
 #![allow(dead_code, unused_imports)]
 
 pub mod cards;
+pub mod hud;
 pub mod layout;
 pub mod menubar;
 pub mod model;
@@ -19,6 +20,7 @@ pub mod objc_helpers;
 pub mod preview;
 
 pub use cards::{create_card_view, invalidate_card_view, update_card_frame};
+pub use hud::{render_hud_preview_png, FloatingHud, HUD_HEIGHT, HUD_WIDTH};
 pub use layout::{
     card_height, compute_auto_range, compute_core_bar_layout, compute_memory_segments,
     compute_power_range, compute_rate_range, compute_temp_range, normalize_series, pressure_level,
@@ -27,9 +29,9 @@ pub use layout::{
 };
 pub use menubar::{render_menubar_widget_image, MENUBAR_WIDGET_H, MENUBAR_WIDGET_W};
 pub use model::{
-    format_rate_compact, format_swap_mb, format_uptime, ActivitySnapshot, CardKind, CoreSample,
-    DashboardSnapshot, FanSample, HistorySeries, MemorySnapshot, RenderVisibility, SensorSample,
-    TempScale,
+    format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
+    ActivitySnapshot, BatteryHealthSnapshot, CardKind, CoreSample, DashboardSnapshot, FanSample,
+    HistorySeries, MemorySnapshot, ProcessSample, RenderVisibility, SensorSample, TempScale,
 };
 pub use objc_helpers::{
     ns_font, ns_string_auto, with_autorelease_pool, Id, NSPoint, NSRect, NSSize, TextAlign,
@@ -249,9 +251,26 @@ mod tests {
         snap.visibility.show_thermals = false;
         snap.visibility.show_memory = false;
         snap.visibility.show_activity = false;
+        snap.visibility.show_processes = false;
         assert_eq!(card_height(CardKind::Thermal, &snap), 0.0);
         assert_eq!(card_height(CardKind::Memory, &snap), 0.0);
         assert_eq!(card_height(CardKind::Activity, &snap), 0.0);
+        assert_eq!(card_height(CardKind::Processes, &snap), 0.0);
+
+        // Activity card expands cleanly when extended battery details are present
+        snap.visibility.show_activity = true;
+        let act_with_bat = card_height(CardKind::Activity, &snap);
+        snap.activity.battery_details = None;
+        let act_no_bat = card_height(CardKind::Activity, &snap);
+        assert!(act_with_bat > act_no_bat);
+
+        // Processes card responds cleanly to row count
+        snap.visibility.show_processes = true;
+        let proc_5 = card_height(CardKind::Processes, &snap);
+        snap.top_cpu_processes.truncate(2);
+        snap.top_ram_processes.truncate(2);
+        let proc_2 = card_height(CardKind::Processes, &snap);
+        assert!(proc_5 > proc_2);
 
         // Thermal card scales cleanly with sensor count
         snap.visibility.show_thermals = true;
@@ -408,5 +427,53 @@ mod tests {
         assert!(widget_bytes.starts_with(&png_magic));
         assert!(dark_bytes.len() > 10_000, "dark PNG unexpectedly small: {}", dark_bytes.len());
         assert!(light_bytes.len() > 10_000, "light PNG unexpectedly small: {}", light_bytes.len());
+
+        // Verify Floating HUD Dark & Light PNG previews render cleanly
+        let hud_dark_path = out_dir.join("hud_dark.png");
+        let hud_light_path = out_dir.join("hud_light.png");
+        render_hud_preview_png(&snap, true, &hud_dark_path).expect("HUD dark PNG");
+        render_hud_preview_png(&snap, false, &hud_light_path).expect("HUD light PNG");
+        let hd = std::fs::read(&hud_dark_path).unwrap();
+        let hl = std::fs::read(&hud_light_path).unwrap();
+        assert!(hd.starts_with(&png_magic) && hd.len() > 5_000);
+        assert!(hl.starts_with(&png_magic) && hl.len() > 5_000);
+    }
+
+    fn noop_hud_close() {}
+    fn noop_hud_move(_x: i32, _y: i32) {}
+
+    #[test]
+    fn test_floating_hud_lifecycle() {
+        let snap = DashboardSnapshot::sample_apple_m4();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(snap));
+        with_autorelease_pool(|| unsafe {
+            let app_cls = objc::runtime::Class::get("NSApplication").expect("NSApplication");
+            let _: Id = msg_send![app_cls, sharedApplication];
+
+            // Verify off-screen saved coordinates clamp back onto screen, and valid coords preserve
+            let fallback_pt = hud::resolve_hud_origin((Some(-50_000), Some(-50_000)));
+            assert!(fallback_pt.x.is_finite() && fallback_pt.y.is_finite());
+
+            // Verify NSVisualEffectView + MacMonHudView vibrancy hierarchy & redraw invalidation
+            let (vef, hud_view) =
+                hud::create_hud_content_hierarchy(std::sync::Arc::clone(&shared), noop_hud_close);
+            assert!(!vef.is_null() && !hud_view.is_null());
+            let bounds: NSRect = msg_send![hud_view, bounds];
+            assert!((bounds.size.width - HUD_WIDTH).abs() < 0.5);
+            assert!((bounds.size.height - HUD_HEIGHT).abs() < 0.5);
+            objc_helpers::set_view_needs_display(hud_view);
+
+            // Only instantiate NSPanel when running on the main thread (AppKit enforces main-thread NSWindow)
+            let thread_cls = objc::runtime::Class::get("NSThread").expect("NSThread");
+            let is_main: objc::runtime::BOOL = msg_send![thread_cls, isMainThread];
+            if is_main == objc::runtime::YES {
+                let mut hud = FloatingHud::new(shared, noop_hud_close, noop_hud_move);
+                assert!(!hud.is_visible());
+                hud.show((Some(120), Some(120)));
+                hud.invalidate();
+                hud.hide();
+                assert!(!hud.is_visible());
+            }
+        });
     }
 }

@@ -178,6 +178,7 @@ pub struct SystemMetrics {
     pub battery_percent: Option<u8>,
     pub battery_charging: Option<bool>,
     pub battery_plugged: Option<bool>,
+    pub battery_details: Option<crate::battery::BatteryDetails>,
 
     // Detailed Memory
     pub ram_used_bytes: u64,
@@ -231,6 +232,7 @@ impl Default for SystemMetrics {
             battery_percent: None,
             battery_charging: None,
             battery_plugged: None,
+            battery_details: None,
             ram_used_bytes: 0,
             ram_total_bytes: 0,
             swap_used_bytes: 0,
@@ -603,6 +605,7 @@ impl SystemMetrics {
             battery_percent: m.battery_percent,
             battery_charging: m.battery_charging,
             battery_plugged: m.battery_plugged,
+            battery_details: None,
             ram_used_bytes: m.memory.ram_usage,
             ram_total_bytes: m.memory.ram_total,
             swap_used_bytes: m.memory.swap_usage,
@@ -1077,6 +1080,7 @@ fn get_host_cpu_ticks() -> Option<[u32; 4]> {
 pub struct Collector {
     sampler: Option<Sampler>,
     thermal_reader: ThermalReader,
+    battery_reader: crate::battery::BatteryReader,
     mac_model: Option<String>,
     chip_name: Option<String>,
     prev_cpu_ticks: Option<[u32; 4]>,
@@ -1094,11 +1098,13 @@ impl Collector {
             }
         };
         let thermal_reader = ThermalReader::new();
+        let battery_reader = crate::battery::BatteryReader::new();
         let (mac_model, chip_name) = get_hardware_info();
         let prev_cpu_ticks = get_host_cpu_ticks();
         Self {
             sampler,
             thermal_reader,
+            battery_reader,
             mac_model,
             chip_name,
             prev_cpu_ticks,
@@ -1127,6 +1133,7 @@ impl Collector {
 
         let summary = self.thermal_reader.read();
         metrics.apply_thermal_summary(summary);
+        self.apply_battery_details(&mut metrics);
         self.last_sample_at = Some(Instant::now());
         metrics
     }
@@ -1162,8 +1169,30 @@ impl Collector {
 
         let summary = self.thermal_reader.read();
         metrics.apply_thermal_summary(summary);
+        self.apply_battery_details(&mut metrics);
         self.last_sample_at = Some(Instant::now());
         metrics
+    }
+
+    fn apply_battery_details(&mut self, metrics: &mut SystemMetrics) {
+        if let Some((mut bd, basic)) = self.battery_reader.read_with_basic() {
+            if metrics.battery_percent.is_none() {
+                metrics.battery_percent = basic.percent;
+            }
+            if metrics.battery_charging.is_none() {
+                metrics.battery_charging = basic.is_charging;
+            }
+            if metrics.battery_plugged.is_none() {
+                metrics.battery_plugged = basic.is_plugged;
+            }
+            if metrics.battery_temp.is_none() {
+                metrics.battery_temp = bd.temperature_c;
+            }
+            if bd.temperature_c.is_none() {
+                bd.temperature_c = metrics.battery_temp;
+            }
+            metrics.battery_details = Some(bd);
+        }
     }
 
     fn fallback_sample(&mut self, sample_duration_ms: u32) -> SystemMetrics {
@@ -1280,6 +1309,7 @@ mod tests {
         assert_eq!(m.gpu_scaled_pct, 0.0);
         assert_eq!(m.uptime_secs, None);
         assert!(m.thermal_sensors.is_empty());
+        assert_eq!(m.battery_details, None);
     }
 
     #[test]
