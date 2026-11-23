@@ -84,6 +84,9 @@ else
     cp -R -p "$APP_PATH" "$STAGING_DIR/$APP_BASENAME"
 fi
 
+xattr -cr "$STAGING_DIR/$APP_BASENAME" 2>/dev/null || true
+codesign --verify --deep --strict "$STAGING_DIR/$APP_BASENAME"
+
 # Create symlink to /Applications for drag-and-drop installation
 echo "==> Creating /Applications symlink for drag-and-drop..."
 ln -s /Applications "$STAGING_DIR/Applications"
