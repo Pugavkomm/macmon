@@ -35,11 +35,12 @@ pub use model::{
     format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
     ActivitySnapshot, BatteryHealthSnapshot, CardKind, CoreSample, DashboardSnapshot, FanSample,
     HistorySeries, MemorySnapshot, ProcessSample, RenderVisibility, SensorSample, TempScale,
+    ThemeStyle,
 };
 pub use objc_helpers::{
-    ns_font, ns_string_auto, with_autorelease_pool, Id, NSPoint, NSRect, NSSize, TextAlign,
-    ThemeColors, FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR, FONT_WEIGHT_SEMIBOLD,
-    NIL,
+    ns_font, ns_string_auto, with_autorelease_pool, Id, LineStyle, NSPoint, NSRect, NSSize,
+    TextAlign, ThemeColors, FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR,
+    FONT_WEIGHT_SEMIBOLD, NIL,
 };
 pub use preview::{render_dashboard_preview_png, render_menubar_widget_preview_png};
 
@@ -508,5 +509,44 @@ mod tests {
             assert!((size.width - MENUBAR_WIDGET_W).abs() < 0.1);
             assert!((size.height - MENUBAR_WIDGET_H).abs() < 0.1);
         });
+    }
+
+    #[test]
+    fn test_grayscale_theme_and_line_styles() {
+        assert_eq!(ThemeStyle::default(), ThemeStyle::Default);
+        assert!(LineStyle::Solid.dash_pattern().is_empty());
+        assert_ne!(LineStyle::Dashed.dash_pattern(), LineStyle::Dotted.dash_pattern());
+        assert_ne!(LineStyle::DashDot.dash_pattern(), LineStyle::Dashed.dash_pattern());
+
+        let mut snap = DashboardSnapshot::sample_apple_m4();
+        assert_eq!(snap.theme_style, ThemeStyle::Default);
+        snap.theme_style = ThemeStyle::Grayscale;
+
+        with_autorelease_pool(|| {
+            let color_theme = ThemeColors::for_options(true, false);
+            let gray_theme = ThemeColors::for_options(true, true);
+            assert!(!color_theme.grayscale);
+            assert!(gray_theme.grayscale);
+        });
+
+        let out_dir = std::env::var("MACMON_PREVIEW_OUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("macmon_v2_graphics_previews"));
+        let gray_dark = out_dir.join("dashboard_grayscale_dark.png");
+        let gray_light = out_dir.join("dashboard_grayscale_light.png");
+        let hud_gray_dark = out_dir.join("hud_grayscale_dark.png");
+        let hud_gray_light = out_dir.join("hud_grayscale_light.png");
+
+        render_dashboard_preview_png(&snap, true, &gray_dark).expect("Grayscale dark dashboard");
+        render_dashboard_preview_png(&snap, false, &gray_light).expect("Grayscale light dashboard");
+        render_hud_preview_png(&snap, true, &hud_gray_dark).expect("Grayscale dark HUD");
+        render_hud_preview_png(&snap, false, &hud_gray_light).expect("Grayscale light HUD");
+
+        let png_magic = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        for p in [&gray_dark, &gray_light, &hud_gray_dark, &hud_gray_light] {
+            let bytes = std::fs::read(p).expect("read grayscale PNG");
+            assert!(bytes.starts_with(&png_magic));
+            assert!(bytes.len() > 5_000, "grayscale PNG unexpectedly small: {}", bytes.len());
+        }
     }
 }

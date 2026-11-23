@@ -7,11 +7,12 @@
 #![allow(unexpected_cfgs)]
 
 use super::layout::{compute_auto_range, normalize_series, ChartRange, Point, Rect};
-use super::model::{format_mem_short, CardKind, DashboardSnapshot};
+use super::model::{format_mem_short, CardKind, DashboardSnapshot, ThemeStyle};
 use super::objc_helpers::{
-    draw_area_series, draw_circle_dot, draw_line, draw_line_series, draw_pill_badge_right,
-    draw_text, fill_and_stroke_rounded_rect, fill_rounded_rect, ns_font, ns_string_auto,
-    set_view_needs_display, with_autorelease_pool, Id, NSAppearanceNameAqua,
+    draw_area_series, draw_area_series_styled, draw_circle_dot, draw_line, draw_line_series,
+    draw_line_series_styled, draw_line_swatch, draw_pill_badge_right, draw_text,
+    fill_and_stroke_rounded_rect, fill_rounded_rect, ns_font, ns_string_auto,
+    set_view_needs_display, with_autorelease_pool, Id, LineStyle, NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua, NSPoint, NSRect, NSSize, TextAlign, ThemeColors, FONT_WEIGHT_BOLD,
     FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR, FONT_WEIGHT_SEMIBOLD, NIL,
 };
@@ -151,7 +152,10 @@ extern "C" fn hud_view_draw_rect(this: &Object, _cmd: Sel, _dirty: NSRect) {
             Err(p) => p.into_inner().clone(),
         };
         let bounds: NSRect = msg_send![this, bounds];
-        let colors = ThemeColors::for_contrast(snapshot.high_contrast_borders);
+        let colors = ThemeColors::for_options(
+            snapshot.high_contrast_borders,
+            snapshot.theme_style == ThemeStyle::Grayscale,
+        );
         draw_hud(&snapshot, bounds.size.width.max(HUD_WIDTH), bounds.size.height.max(HUD_HEIGHT), &colors);
     });
 }
@@ -604,29 +608,69 @@ pub(crate) unsafe fn draw_hud(s: &DashboardSnapshot, w: f64, h: f64, c: &ThemeCo
         );
 
         let leg_font = ns_font(7.0, FONT_WEIGHT_SEMIBOLD, false);
-        draw_circle_dot(spark_box.x + 7.0, spark_box.y + 6.5, 2.0, c.blue);
-        draw_text(
-            "CPU",
-            Rect::new(spark_box.x + 11.5, spark_box.y + 2.0, 26.0, 9.0),
-            leg_font,
-            c.secondary_label,
-            TextAlign::Left,
-        );
-        draw_circle_dot(spark_box.x + 7.0, spark_box.y + spark_h - 6.5, 2.0, c.purple);
-        draw_text(
-            "GPU",
-            Rect::new(spark_box.x + 11.5, spark_box.y + spark_h - 11.0, 26.0, 9.0),
-            leg_font,
-            c.secondary_label,
-            TextAlign::Left,
-        );
+        let plot = if c.grayscale {
+            draw_line_swatch(
+                spark_box.x + 5.5,
+                spark_box.y + 6.5,
+                9.0,
+                1.35,
+                c.blue,
+                LineStyle::Solid,
+            );
+            draw_text(
+                "CPU",
+                Rect::new(spark_box.x + 17.0, spark_box.y + 2.0, 24.0, 9.0),
+                leg_font,
+                c.secondary_label,
+                TextAlign::Left,
+            );
+            draw_line_swatch(
+                spark_box.x + 5.5,
+                spark_box.y + spark_h - 6.5,
+                9.0,
+                1.25,
+                c.teal,
+                LineStyle::Dashed,
+            );
+            draw_text(
+                "GPU",
+                Rect::new(spark_box.x + 17.0, spark_box.y + spark_h - 11.0, 24.0, 9.0),
+                leg_font,
+                c.secondary_label,
+                TextAlign::Left,
+            );
 
-        let plot = Rect::new(
-            spark_box.x + 38.0,
-            spark_box.y + 3.0,
-            (spark_box.w - 42.0).max(20.0),
-            spark_box.h - 6.0,
-        );
+            Rect::new(
+                spark_box.x + 43.0,
+                spark_box.y + 3.0,
+                (spark_box.w - 47.0).max(20.0),
+                spark_box.h - 6.0,
+            )
+        } else {
+            draw_circle_dot(spark_box.x + 7.0, spark_box.y + 6.5, 2.0, c.blue);
+            draw_text(
+                "CPU",
+                Rect::new(spark_box.x + 11.5, spark_box.y + 2.0, 26.0, 9.0),
+                leg_font,
+                c.secondary_label,
+                TextAlign::Left,
+            );
+            draw_circle_dot(spark_box.x + 7.0, spark_box.y + spark_h - 6.5, 2.0, c.purple);
+            draw_text(
+                "GPU",
+                Rect::new(spark_box.x + 11.5, spark_box.y + spark_h - 11.0, 26.0, 9.0),
+                leg_font,
+                c.secondary_label,
+                TextAlign::Left,
+            );
+
+            Rect::new(
+                spark_box.x + 38.0,
+                spark_box.y + 3.0,
+                (spark_box.w - 42.0).max(20.0),
+                spark_box.h - 6.0,
+            )
+        };
         draw_line(
             Point {
                 x: plot.x,
@@ -641,17 +685,32 @@ pub(crate) unsafe fn draw_hud(s: &DashboardSnapshot, w: f64, h: f64, c: &ThemeCo
             true,
         );
 
-        if !s.history.gpu_load.is_empty() {
-            let pts = normalize_series(&s.history.gpu_load, plot, ChartRange::PERCENT);
-            draw_line_series(&pts, ThemeColors::with_alpha(c.purple, 0.85), 1.15);
-        }
-        if !s.history.cpu_load.is_empty() {
-            let pts = normalize_series(&s.history.cpu_load, plot, ChartRange::PERCENT);
-            draw_area_series(&pts, plot.bottom(), c.blue, 1.4, 0.25, 0.02);
-        } else if !s.history.soc_power_w.is_empty() {
-            let range = compute_auto_range(&[&s.history.soc_power_w], Some(0.0), 10.0, 1.15);
-            let pts = normalize_series(&s.history.soc_power_w, plot, range);
-            draw_area_series(&pts, plot.bottom(), c.orange, 1.4, 0.25, 0.02);
+        if c.grayscale {
+            if !s.history.gpu_load.is_empty() {
+                let pts = normalize_series(&s.history.gpu_load, plot, ChartRange::PERCENT);
+                draw_line_series_styled(&pts, c.teal, 1.25, LineStyle::Dashed);
+            }
+            if !s.history.cpu_load.is_empty() {
+                let pts = normalize_series(&s.history.cpu_load, plot, ChartRange::PERCENT);
+                draw_area_series_styled(&pts, plot.bottom(), c.blue, 1.4, 0.16, 0.02, LineStyle::Solid);
+            } else if !s.history.soc_power_w.is_empty() {
+                let range = compute_auto_range(&[&s.history.soc_power_w], Some(0.0), 10.0, 1.15);
+                let pts = normalize_series(&s.history.soc_power_w, plot, range);
+                draw_area_series_styled(&pts, plot.bottom(), c.orange, 1.4, 0.16, 0.02, LineStyle::Solid);
+            }
+        } else {
+            if !s.history.gpu_load.is_empty() {
+                let pts = normalize_series(&s.history.gpu_load, plot, ChartRange::PERCENT);
+                draw_line_series(&pts, ThemeColors::with_alpha(c.purple, 0.85), 1.15);
+            }
+            if !s.history.cpu_load.is_empty() {
+                let pts = normalize_series(&s.history.cpu_load, plot, ChartRange::PERCENT);
+                draw_area_series(&pts, plot.bottom(), c.blue, 1.4, 0.25, 0.02);
+            } else if !s.history.soc_power_w.is_empty() {
+                let range = compute_auto_range(&[&s.history.soc_power_w], Some(0.0), 10.0, 1.15);
+                let pts = normalize_series(&s.history.soc_power_w, plot, range);
+                draw_area_series(&pts, plot.bottom(), c.orange, 1.4, 0.25, 0.02);
+            }
         }
     }
     let _ = CardKind::Header;

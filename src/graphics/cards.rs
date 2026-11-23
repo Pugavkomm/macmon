@@ -16,14 +16,15 @@ use super::layout::{
 };
 use super::model::{
     format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
-    CardKind, DashboardSnapshot,
+    CardKind, DashboardSnapshot, ThemeStyle,
 };
 use super::objc_helpers::{
-    clip_rounded_rect, draw_area_series, draw_circle_dot, draw_line, draw_line_series,
-    draw_pill_badge_right, draw_text, fill_and_stroke_rounded_rect, fill_rounded_rect,
-    measure_text_width, ns_font, restore_graphics_state, save_graphics_state,
-    set_view_needs_display, with_autorelease_pool, Id, NSRect, NSSize, TextAlign, ThemeColors,
-    FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR, FONT_WEIGHT_SEMIBOLD,
+    clip_rounded_rect, draw_area_series, draw_area_series_styled, draw_circle_dot, draw_line,
+    draw_line_series, draw_line_series_styled, draw_line_swatch, draw_pill_badge_right, draw_text,
+    fill_and_stroke_rounded_rect, fill_rounded_rect, measure_text_width, ns_font,
+    restore_graphics_state, save_graphics_state, set_view_needs_display, with_autorelease_pool, Id,
+    LineStyle, NSRect, NSSize, TextAlign, ThemeColors, FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM,
+    FONT_WEIGHT_REGULAR, FONT_WEIGHT_SEMIBOLD,
 };
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Object, Sel, BOOL, YES};
@@ -127,7 +128,10 @@ extern "C" fn card_view_draw_rect(this: &Object, _cmd: Sel, _dirty_rect: NSRect)
             return;
         }
 
-        let colors = ThemeColors::for_contrast(snapshot.high_contrast_borders);
+        let colors = ThemeColors::for_options(
+            snapshot.high_contrast_borders,
+            snapshot.theme_style == ThemeStyle::Grayscale,
+        );
         draw_card(kind, &snapshot, view_w, view_h, &colors);
     });
 }
@@ -275,6 +279,35 @@ unsafe fn draw_legend_item_right(
         );
         draw_circle_dot(text_x - 5.5, y + 5.5, 2.3, dot_color);
         w + 11.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_legend_line_item_right(
+    right_x: f64,
+    y: f64,
+    label: &str,
+    color: Id,
+    style: LineStyle,
+    text_color: Id,
+    font: Id,
+    grayscale: bool,
+) -> f64 {
+    unsafe {
+        if !grayscale {
+            return draw_legend_item_right(right_x, y, label, color, text_color, font);
+        }
+        let w = measure_text_width(label, font).ceil();
+        let text_x = right_x - w;
+        draw_text(
+            label,
+            Rect::new(text_x, y, w + 1.0, LEGEND_ROW_H),
+            font,
+            text_color,
+            TextAlign::Left,
+        );
+        draw_line_swatch(text_x - 16.5, y + 5.5, 13.0, 1.5, color, style);
+        w + 19.5
     }
 }
 
@@ -483,14 +516,50 @@ unsafe fn draw_cpu_card(
                 TextAlign::Left,
             );
 
+            let gpu_col = if c.grayscale {
+                c.teal
+            } else {
+                ThemeColors::with_alpha(c.purple, 0.85)
+            };
+            let gpu_style = if c.grayscale {
+                LineStyle::Dotted
+            } else {
+                LineStyle::Solid
+            };
+            let e_col = if c.grayscale { c.amber } else { c.teal };
+            let e_style = if c.grayscale {
+                LineStyle::Dashed
+            } else {
+                LineStyle::Solid
+            };
+            let p_col = c.blue;
+            let p_style = LineStyle::Solid;
+
             let mut rx = wl.content_right;
             if !s.history.gpu_load.is_empty() {
-                let w = draw_legend_item_right(rx, y, "GPU", c.purple, c.secondary_label, leg_font);
+                let w = draw_legend_line_item_right(
+                    rx,
+                    y,
+                    "GPU",
+                    gpu_col,
+                    gpu_style,
+                    c.secondary_label,
+                    leg_font,
+                    c.grayscale,
+                );
                 rx -= w + 6.0;
             }
             if !s.history.e_core_load.is_empty() {
-                let w =
-                    draw_legend_item_right(rx, y, "E-Core", c.teal, c.secondary_label, leg_font);
+                let w = draw_legend_line_item_right(
+                    rx,
+                    y,
+                    "E-Core",
+                    e_col,
+                    e_style,
+                    c.secondary_label,
+                    leg_font,
+                    c.grayscale,
+                );
                 rx -= w + 6.0;
             }
             let p_lbl = if !s.history.p_core_load.is_empty() {
@@ -498,7 +567,16 @@ unsafe fn draw_cpu_card(
             } else {
                 "CPU"
             };
-            let _ = draw_legend_item_right(rx, y, p_lbl, c.blue, c.secondary_label, leg_font);
+            let _ = draw_legend_line_item_right(
+                rx,
+                y,
+                p_lbl,
+                p_col,
+                p_style,
+                c.secondary_label,
+                leg_font,
+                c.grayscale,
+            );
 
             y += LEGEND_ROW_H + 2.0;
 
@@ -508,13 +586,21 @@ unsafe fn draw_cpu_card(
             // E-Core series (back)
             if !s.history.e_core_load.is_empty() {
                 let pts = normalize_series(&s.history.e_core_load, plot, ChartRange::PERCENT);
-                draw_area_series(&pts, plot.bottom(), c.teal, 1.35, 0.16, 0.01);
+                draw_area_series_styled(
+                    &pts,
+                    plot.bottom(),
+                    e_col,
+                    if c.grayscale { 1.4 } else { 1.35 },
+                    if c.grayscale { 0.0 } else { 0.16 },
+                    0.01,
+                    e_style,
+                );
             }
 
-            // GPU series (subtle overlay)
+            // GPU series (subtle overlay or dotted trace in grayscale)
             if !s.history.gpu_load.is_empty() {
                 let pts = normalize_series(&s.history.gpu_load, plot, ChartRange::PERCENT);
-                draw_line_series(&pts, ThemeColors::with_alpha(c.purple, 0.85), 1.15);
+                draw_line_series_styled(&pts, gpu_col, if c.grayscale { 1.5 } else { 1.15 }, gpu_style);
             }
 
             // P-Core or Total CPU series (front)
@@ -525,7 +611,15 @@ unsafe fn draw_cpu_card(
             };
             if !primary.is_empty() {
                 let pts = normalize_series(primary, plot, ChartRange::PERCENT);
-                draw_area_series(&pts, plot.bottom(), c.blue, 1.6, 0.28, 0.02);
+                draw_area_series_styled(
+                    &pts,
+                    plot.bottom(),
+                    p_col,
+                    1.6,
+                    if c.grayscale { 0.16 } else { 0.28 },
+                    0.02,
+                    p_style,
+                );
             }
 
             y += CPU_CHART_BOX_H;
@@ -588,7 +682,13 @@ unsafe fn draw_cpu_card(
                     let fill_h = ((load as f64 / 100.0) * bar.bar_track_rect.h)
                         .max(if load > 0.5 { 2.5 } else { 0.0 });
                     if fill_h > 0.0 {
-                        let fill_color = if bar.is_efficiency {
+                        let fill_color = if c.grayscale {
+                            if bar.is_efficiency {
+                                c.teal
+                            } else {
+                                c.blue
+                            }
+                        } else if bar.is_efficiency {
                             if load >= 85.0 {
                                 c.green
                             } else {
@@ -753,12 +853,37 @@ unsafe fn draw_thermal_card(
                 })
                 .unwrap_or(c.orange);
 
+            let gpu_col = if c.grayscale { c.teal } else { c.purple };
+            let gpu_style = if c.grayscale {
+                LineStyle::Dashed
+            } else {
+                LineStyle::Solid
+            };
+
             let mut rx = wl.content_right;
             if !s.history.gpu_temp_c.is_empty() {
-                let w = draw_legend_item_right(rx, y, "GPU", c.purple, c.secondary_label, leg_font);
+                let w = draw_legend_line_item_right(
+                    rx,
+                    y,
+                    "GPU",
+                    gpu_col,
+                    gpu_style,
+                    c.secondary_label,
+                    leg_font,
+                    c.grayscale,
+                );
                 rx -= w + 7.0;
             }
-            let _ = draw_legend_item_right(rx, y, "CPU", cpu_stroke, c.secondary_label, leg_font);
+            let _ = draw_legend_line_item_right(
+                rx,
+                y,
+                "CPU",
+                cpu_stroke,
+                LineStyle::Solid,
+                c.secondary_label,
+                leg_font,
+                c.grayscale,
+            );
             y += LEGEND_ROW_H + 2.0;
 
             let range = compute_temp_range(&s.history.cpu_temp_c, &s.history.gpu_temp_c);
@@ -771,11 +896,27 @@ unsafe fn draw_thermal_card(
 
             if !s.history.gpu_temp_c.is_empty() {
                 let pts = normalize_series(&s.history.gpu_temp_c, plot, range);
-                draw_area_series(&pts, plot.bottom(), c.purple, 1.3, 0.12, 0.01);
+                draw_area_series_styled(
+                    &pts,
+                    plot.bottom(),
+                    gpu_col,
+                    if c.grayscale { 1.4 } else { 1.3 },
+                    if c.grayscale { 0.0 } else { 0.12 },
+                    0.01,
+                    gpu_style,
+                );
             }
             if !s.history.cpu_temp_c.is_empty() {
                 let pts = normalize_series(&s.history.cpu_temp_c, plot, range);
-                draw_area_series(&pts, plot.bottom(), cpu_stroke, 1.6, 0.26, 0.02);
+                draw_area_series_styled(
+                    &pts,
+                    plot.bottom(),
+                    cpu_stroke,
+                    1.6,
+                    if c.grayscale { 0.16 } else { 0.26 },
+                    0.02,
+                    LineStyle::Solid,
+                );
             }
 
             y += THERMAL_CHART_BOX_H;
@@ -918,15 +1059,27 @@ unsafe fn draw_memory_card(
         clip_rounded_rect(bar_rect, 5.0);
         fill_rounded_rect(bar_rect, 0.0, c.track_fill);
 
+        let (wired_col, active_col, comp_col, free_col, seg_gap) = if c.grayscale {
+            (
+                ThemeColors::with_alpha(c.label, 0.90),
+                ThemeColors::with_alpha(c.label, 0.56),
+                ThemeColors::with_alpha(c.label, 0.30),
+                c.tertiary_label,
+                1.25,
+            )
+        } else {
+            (c.orange, c.blue, c.purple, c.tertiary_label, 0.75)
+        };
+
         let mut sx = CONTENT_X;
         let parts = [
-            (segs.wired_w, c.orange),
-            (segs.active_w, c.blue),
-            (segs.compressed_w, c.purple),
+            (segs.wired_w, wired_col),
+            (segs.active_w, active_col),
+            (segs.compressed_w, comp_col),
         ];
         for (w, col) in parts {
             if w > 0.5 {
-                let draw_w = (w - 0.75).max(1.0);
+                let draw_w = (w - seg_gap).max(1.0);
                 fill_rounded_rect(Rect::new(sx, y, draw_w, MEM_BAR_H), 0.0, col);
                 sx += w;
             }
@@ -939,10 +1092,10 @@ unsafe fn draw_memory_card(
         let leg_font = ns_font(8.5, FONT_WEIGHT_MEDIUM, true);
         let col_w = wl.content_w / 4.0;
         let legend_entries = [
-            ("Wired", mem.wired_gb, c.orange),
-            ("Active", mem.active_gb, c.blue),
-            ("Comp", mem.compressed_gb, c.purple),
-            ("Free", mem.free_gb, c.tertiary_label),
+            ("Wired", mem.wired_gb, wired_col),
+            ("Active", mem.active_gb, active_col),
+            ("Comp", mem.compressed_gb, comp_col),
+            ("Free", mem.free_gb, free_col),
         ];
         for (i, (name, gb, dot_col)) in legend_entries.iter().enumerate() {
             let lx = CONTENT_X + i as f64 * col_w;
@@ -1022,19 +1175,37 @@ unsafe fn draw_memory_card(
                 _ => c.green,
             };
 
+            let pres_col = if c.grayscale { c.teal } else { pressure_col };
+            let pres_style = if c.grayscale {
+                LineStyle::Dashed
+            } else {
+                LineStyle::Solid
+            };
+
             let mut rx = wl.content_right;
             if !s.history.memory_pressure.is_empty() {
-                let w = draw_legend_item_right(
+                let w = draw_legend_line_item_right(
                     rx,
                     y,
                     "Pressure",
-                    pressure_col,
+                    pres_col,
+                    pres_style,
                     c.secondary_label,
                     cl_font,
+                    c.grayscale,
                 );
                 rx -= w + 7.0;
             }
-            let _ = draw_legend_item_right(rx, y, "RAM", c.blue, c.secondary_label, cl_font);
+            let _ = draw_legend_line_item_right(
+                rx,
+                y,
+                "RAM",
+                c.blue,
+                LineStyle::Solid,
+                c.secondary_label,
+                cl_font,
+                c.grayscale,
+            );
             y += LEGEND_ROW_H + 2.0;
 
             let chart_box = Rect::new(CONTENT_X, y, wl.content_w, MEM_CHART_BOX_H);
@@ -1042,11 +1213,27 @@ unsafe fn draw_memory_card(
 
             if !s.history.ram_pct.is_empty() {
                 let pts = normalize_series(&s.history.ram_pct, plot, ChartRange::PERCENT);
-                draw_area_series(&pts, plot.bottom(), c.blue, 1.5, 0.24, 0.02);
+                draw_area_series_styled(
+                    &pts,
+                    plot.bottom(),
+                    c.blue,
+                    1.5,
+                    if c.grayscale { 0.16 } else { 0.24 },
+                    0.02,
+                    LineStyle::Solid,
+                );
             }
             if !s.history.memory_pressure.is_empty() {
                 let pts = normalize_series(&s.history.memory_pressure, plot, ChartRange::PERCENT);
-                draw_area_series(&pts, plot.bottom(), pressure_col, 1.3, 0.14, 0.01);
+                draw_area_series_styled(
+                    &pts,
+                    plot.bottom(),
+                    pres_col,
+                    if c.grayscale { 1.4 } else { 1.3 },
+                    if c.grayscale { 0.0 } else { 0.14 },
+                    0.01,
+                    pres_style,
+                );
             }
         }
     }
@@ -1438,26 +1625,53 @@ unsafe fn draw_io_sparkline_row(
             TextAlign::Left,
         );
 
-        // Compact color-coded legend dots for the dual sparkline right next to the title
+        let (p_col, s_col) = if c.grayscale {
+            (c.blue, c.teal)
+        } else {
+            (primary_color, secondary_color)
+        };
+
+        // Compact color-coded dots or dashed/solid swatches for the dual sparkline right next to the title
         if show_sparkline {
-            let mut lx = CONTENT_X + 60.0;
-            draw_circle_dot(lx, y + 5.0, 2.0, primary_color);
-            draw_text(
-                primary_tag,
-                Rect::new(lx + 4.0, y + 0.5, 14.0, 10.0),
-                tag_font,
-                c.tertiary_label,
-                TextAlign::Left,
-            );
-            lx += 18.0;
-            draw_circle_dot(lx, y + 5.0, 2.0, secondary_color);
-            draw_text(
-                secondary_tag,
-                Rect::new(lx + 4.0, y + 0.5, 14.0, 10.0),
-                tag_font,
-                c.tertiary_label,
-                TextAlign::Left,
-            );
+            if c.grayscale {
+                let mut lx = CONTENT_X + 58.0;
+                draw_line_swatch(lx, y + 5.0, 10.0, 1.35, p_col, LineStyle::Solid);
+                draw_text(
+                    primary_tag,
+                    Rect::new(lx + 12.5, y + 0.5, 13.0, 10.0),
+                    tag_font,
+                    c.tertiary_label,
+                    TextAlign::Left,
+                );
+                lx += 26.0;
+                draw_line_swatch(lx, y + 5.0, 10.0, 1.3, s_col, LineStyle::Dashed);
+                draw_text(
+                    secondary_tag,
+                    Rect::new(lx + 12.5, y + 0.5, 13.0, 10.0),
+                    tag_font,
+                    c.tertiary_label,
+                    TextAlign::Left,
+                );
+            } else {
+                let mut lx = CONTENT_X + 60.0;
+                draw_circle_dot(lx, y + 5.0, 2.0, p_col);
+                draw_text(
+                    primary_tag,
+                    Rect::new(lx + 4.0, y + 0.5, 14.0, 10.0),
+                    tag_font,
+                    c.tertiary_label,
+                    TextAlign::Left,
+                );
+                lx += 18.0;
+                draw_circle_dot(lx, y + 5.0, 2.0, s_col);
+                draw_text(
+                    secondary_tag,
+                    Rect::new(lx + 4.0, y + 0.5, 14.0, 10.0),
+                    tag_font,
+                    c.tertiary_label,
+                    TextAlign::Left,
+                );
+            }
         }
 
         draw_text(
@@ -1487,13 +1701,24 @@ unsafe fn draw_io_sparkline_row(
             );
             let range = compute_rate_range(primary_series, secondary_series);
 
-            if !secondary_series.is_empty() {
-                let pts = normalize_series(secondary_series, plot, range);
-                draw_area_series(&pts, plot.bottom(), secondary_color, 1.1, 0.14, 0.01);
-            }
-            if !primary_series.is_empty() {
-                let pts = normalize_series(primary_series, plot, range);
-                draw_area_series(&pts, plot.bottom(), primary_color, 1.35, 0.24, 0.02);
+            if c.grayscale {
+                if !secondary_series.is_empty() {
+                    let pts = normalize_series(secondary_series, plot, range);
+                    draw_area_series_styled(&pts, plot.bottom(), s_col, 1.25, 0.0, 0.0, LineStyle::Dashed);
+                }
+                if !primary_series.is_empty() {
+                    let pts = normalize_series(primary_series, plot, range);
+                    draw_area_series_styled(&pts, plot.bottom(), p_col, 1.35, 0.16, 0.02, LineStyle::Solid);
+                }
+            } else {
+                if !secondary_series.is_empty() {
+                    let pts = normalize_series(secondary_series, plot, range);
+                    draw_area_series(&pts, plot.bottom(), s_col, 1.1, 0.14, 0.01);
+                }
+                if !primary_series.is_empty() {
+                    let pts = normalize_series(primary_series, plot, range);
+                    draw_area_series(&pts, plot.bottom(), p_col, 1.35, 0.24, 0.02);
+                }
             }
         }
     }

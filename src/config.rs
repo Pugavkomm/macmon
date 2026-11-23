@@ -24,6 +24,13 @@ impl Default for DisplayStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeStyle {
+    #[default]
+    Default,
+    Grayscale,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TempUnit {
     Celsius,
@@ -140,6 +147,8 @@ pub struct AppConfig {
     pub hud: HudConfig,
     #[serde(default = "default_true")]
     pub high_contrast_borders: bool,
+    #[serde(default)]
+    pub theme_style: ThemeStyle,
 }
 
 impl Default for AppConfig {
@@ -152,6 +161,7 @@ impl Default for AppConfig {
             sections: DropdownSections::default(),
             hud: HudConfig::default(),
             high_contrast_borders: true,
+            theme_style: ThemeStyle::Default,
         }
     }
 }
@@ -215,6 +225,7 @@ mod tests {
         assert_eq!(cfg.hud.x, None);
         assert_eq!(cfg.hud.y, None);
         assert!(cfg.high_contrast_borders);
+        assert_eq!(cfg.theme_style, ThemeStyle::Default);
     }
 
     #[test]
@@ -252,6 +263,7 @@ mod tests {
         assert!(cfg.sections.show_processes);
         assert!(!cfg.hud.enabled);
         assert!(cfg.high_contrast_borders);
+        assert_eq!(cfg.theme_style, ThemeStyle::Default);
     }
 
     #[test]
@@ -280,6 +292,7 @@ mod tests {
         assert!(cfg.sections.show_processes);
         assert_eq!(cfg.hud, HudConfig::default());
         assert!(cfg.high_contrast_borders);
+        assert_eq!(cfg.theme_style, ThemeStyle::Default);
     }
 
     #[test]
@@ -310,6 +323,7 @@ mod tests {
                 y: Some(740),
             },
             high_contrast_borders: false,
+            theme_style: ThemeStyle::Grayscale,
         };
 
         let json = serde_json::to_string_pretty(&original).expect("serialize config");
@@ -318,6 +332,7 @@ mod tests {
 
         // Explicit explicit opt-out must persist cleanly
         assert!(!parsed.high_contrast_borders);
+        assert_eq!(parsed.theme_style, ThemeStyle::Grayscale);
     }
 
     #[test]

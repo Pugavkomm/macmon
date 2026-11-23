@@ -425,17 +425,32 @@ fn run_render_preview(out_dir: &Path) -> Result<(), String> {
     let light_path = out_dir.join("preview_light.png");
     let hud_dark_path = out_dir.join("preview_hud_dark.png");
     let hud_light_path = out_dir.join("preview_hud_light.png");
+    let gray_dark_path = out_dir.join("preview_grayscale_dark.png");
+    let gray_light_path = out_dir.join("preview_grayscale_light.png");
+    let hud_gray_dark_path = out_dir.join("preview_hud_grayscale_dark.png");
+    let hud_gray_light_path = out_dir.join("preview_hud_grayscale_light.png");
 
     graphics::render_dashboard_preview_png(&snapshot, true, &dark_path)?;
     graphics::render_dashboard_preview_png(&snapshot, false, &light_path)?;
     graphics::render_hud_preview_png(&snapshot, true, &hud_dark_path)?;
     graphics::render_hud_preview_png(&snapshot, false, &hud_light_path)?;
 
+    let mut gray_snap = snapshot.clone();
+    gray_snap.theme_style = graphics::ThemeStyle::Grayscale;
+    graphics::render_dashboard_preview_png(&gray_snap, true, &gray_dark_path)?;
+    graphics::render_dashboard_preview_png(&gray_snap, false, &gray_light_path)?;
+    graphics::render_hud_preview_png(&gray_snap, true, &hud_gray_dark_path)?;
+    graphics::render_hud_preview_png(&gray_snap, false, &hud_gray_light_path)?;
+
     println!("Rendered MacMon v{} previews:", env!("CARGO_PKG_VERSION"));
-    println!("  Dark:      {}", dark_path.display());
-    println!("  Light:     {}", light_path.display());
-    println!("  HUD Dark:  {}", hud_dark_path.display());
-    println!("  HUD Light: {}", hud_light_path.display());
+    println!("  Dark:            {}", dark_path.display());
+    println!("  Light:           {}", light_path.display());
+    println!("  HUD Dark:        {}", hud_dark_path.display());
+    println!("  HUD Light:       {}", hud_light_path.display());
+    println!("  Grayscale Dark:  {}", gray_dark_path.display());
+    println!("  Grayscale Light: {}", gray_light_path.display());
+    println!("  HUD Gray Dark:   {}", hud_gray_dark_path.display());
+    println!("  HUD Gray Light:  {}", hud_gray_light_path.display());
     Ok(())
 }
 

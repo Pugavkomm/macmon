@@ -4,6 +4,14 @@
 //! translate live telemetry into `DashboardSnapshot` with a thin adapter and
 //! `graphics` can render and test completely standalone.
 
+/// Visual color theme style for graphical surfaces and multi-series charts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeStyle {
+    #[default]
+    Default,
+    Grayscale,
+}
+
 /// Temperature display scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TempScale {
@@ -217,6 +225,7 @@ pub struct DashboardSnapshot {
     pub visibility: RenderVisibility,
     pub temp_scale: TempScale,
     pub high_contrast_borders: bool,
+    pub theme_style: ThemeStyle,
 }
 
 impl Default for DashboardSnapshot {
@@ -243,6 +252,7 @@ impl Default for DashboardSnapshot {
             visibility: RenderVisibility::default(),
             temp_scale: TempScale::Celsius,
             high_contrast_borders: true,
+            theme_style: ThemeStyle::Default,
         }
     }
 }
@@ -538,6 +548,7 @@ impl DashboardSnapshot {
             visibility: RenderVisibility::default(),
             temp_scale: TempScale::Celsius,
             high_contrast_borders: true,
+            theme_style: ThemeStyle::Default,
         }
     }
 }

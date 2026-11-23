@@ -276,6 +276,13 @@ pub fn temp_scale_from_unit(unit: TempUnit) -> TempScale {
     }
 }
 
+pub fn theme_style_from_config(style: crate::config::ThemeStyle) -> graphics::ThemeStyle {
+    match style {
+        crate::config::ThemeStyle::Default => graphics::ThemeStyle::Default,
+        crate::config::ThemeStyle::Grayscale => graphics::ThemeStyle::Grayscale,
+    }
+}
+
 /// Converts live `(&SystemMetrics, &MetricsHistory, &AppConfig)` into an existing
 /// `DashboardSnapshot` in-place, reusing `HistorySeries` vector capacities.
 pub fn sync_dashboard_snapshot(
@@ -408,6 +415,7 @@ pub fn sync_dashboard_snapshot(
     dst.visibility = render_visibility_from_config(config);
     dst.temp_scale = temp_scale_from_unit(config.temp_unit);
     dst.high_contrast_borders = config.high_contrast_borders;
+    dst.theme_style = theme_style_from_config(config.theme_style);
 }
 
 /// Synchronizes lazy top-process lists into `DashboardSnapshot` in-place.
@@ -734,6 +742,10 @@ pub const TAG_HIGH_CONTRAST: isize = 507;
 pub const TAG_TEMP_CELSIUS: isize = 601;
 pub const TAG_TEMP_FAHRENHEIT: isize = 602;
 
+// Theme Style Toggles
+pub const TAG_THEME_DEFAULT: isize = 701;
+pub const TAG_THEME_GRAYSCALE: isize = 702;
+
 /// Applies a settings menu action tag to `config`. Returns `true` if `config` was handled.
 pub fn apply_config_action(config: &mut AppConfig, tag: isize) -> bool {
     match tag {
@@ -765,6 +777,9 @@ pub fn apply_config_action(config: &mut AppConfig, tag: isize) -> bool {
 
         TAG_TEMP_CELSIUS => config.temp_unit = TempUnit::Celsius,
         TAG_TEMP_FAHRENHEIT => config.temp_unit = TempUnit::Fahrenheit,
+
+        TAG_THEME_DEFAULT => config.theme_style = crate::config::ThemeStyle::Default,
+        TAG_THEME_GRAYSCALE => config.theme_style = crate::config::ThemeStyle::Grayscale,
 
         _ => return false,
     }
@@ -799,6 +814,7 @@ impl LazyRenderState {
         initial.visibility = render_visibility_from_config(config);
         initial.temp_scale = temp_scale_from_unit(config.temp_unit);
         initial.high_contrast_borders = config.high_contrast_borders;
+        initial.theme_style = theme_style_from_config(config.theme_style);
 
         Self {
             menu_is_open: AtomicBool::new(false),
@@ -960,6 +976,7 @@ impl LazyRenderState {
             guard.visibility = render_visibility_from_config(config);
             guard.temp_scale = temp_scale_from_unit(config.temp_unit);
             guard.high_contrast_borders = config.high_contrast_borders;
+            guard.theme_style = theme_style_from_config(config.theme_style);
         }
         sync_dashboard_processes(&mut guard, &self.latest_processes, self.processes_warming_up);
         self.needs_redraw.store(false, Ordering::SeqCst);
@@ -1016,6 +1033,10 @@ pub struct TrayUi {
     pub item_sec_memory: Id,
     pub item_sec_activity: Id,
     pub item_sec_processes: Id,
+
+    // Styles submenu items
+    pub item_theme_default: Id,
+    pub item_theme_grayscale: Id,
     pub item_high_contrast: Id,
 
     // Temperature Unit items
@@ -1218,9 +1239,16 @@ impl TrayUi {
                 "Top Processes",
                 TAG_SEC_PROCESSES,
             );
-            add_separator(sections_menu);
+
+            // 7b. Styles Submenu
+            let styles_menu = add_submenu(menu, "Styles");
+            let item_theme_default =
+                add_action_item(styles_menu, handler, "Default", TAG_THEME_DEFAULT);
+            let item_theme_grayscale =
+                add_action_item(styles_menu, handler, "Grayscale", TAG_THEME_GRAYSCALE);
+            add_separator(styles_menu);
             let item_high_contrast = add_action_item(
-                sections_menu,
+                styles_menu,
                 handler,
                 "High Contrast Borders",
                 TAG_HIGH_CONTRAST,
@@ -1314,6 +1342,8 @@ impl TrayUi {
                 item_sec_memory,
                 item_sec_activity,
                 item_sec_processes,
+                item_theme_default,
+                item_theme_grayscale,
                 item_high_contrast,
 
                 item_temp_celsius,
@@ -1599,6 +1629,16 @@ impl TrayUi {
             set_check(self.item_sec_memory, sec.show_memory);
             set_check(self.item_sec_activity, sec.show_activity);
             set_check(self.item_sec_processes, sec.show_processes);
+
+            // Styles checkmarks
+            set_check(
+                self.item_theme_default,
+                self.config.theme_style == crate::config::ThemeStyle::Default,
+            );
+            set_check(
+                self.item_theme_grayscale,
+                self.config.theme_style == crate::config::ThemeStyle::Grayscale,
+            );
             set_check(self.item_high_contrast, self.config.high_contrast_borders);
 
             // HUD & Launch at login checkmarks
@@ -2171,6 +2211,8 @@ mod tests {
             TAG_HIGH_CONTRAST,
             TAG_TEMP_CELSIUS,
             TAG_TEMP_FAHRENHEIT,
+            TAG_THEME_DEFAULT,
+            TAG_THEME_GRAYSCALE,
         ];
         let set: HashSet<isize> = tags.iter().copied().collect();
         assert_eq!(set.len(), tags.len(), "All menu action tags must be unique");
@@ -2230,6 +2272,13 @@ mod tests {
         assert!(apply_config_action(&mut cfg, TAG_HIGH_CONTRAST));
         assert!(cfg.high_contrast_borders);
 
+        // Theme Styles toggle (defaults to Default)
+        assert_eq!(cfg.theme_style, crate::config::ThemeStyle::Default);
+        assert!(apply_config_action(&mut cfg, TAG_THEME_GRAYSCALE));
+        assert_eq!(cfg.theme_style, crate::config::ThemeStyle::Grayscale);
+        assert!(apply_config_action(&mut cfg, TAG_THEME_DEFAULT));
+        assert_eq!(cfg.theme_style, crate::config::ThemeStyle::Default);
+
         // Floating HUD toggle
         assert!(!cfg.hud.enabled);
         assert!(apply_config_action(&mut cfg, TAG_TOGGLE_HUD));
@@ -2267,9 +2316,12 @@ mod tests {
         assert!(!snap.visibility.show_per_core);
         assert!(snap.visibility.show_charts);
         assert!(snap.high_contrast_borders);
+        assert_eq!(snap.theme_style, graphics::ThemeStyle::Default);
         cfg.high_contrast_borders = false;
+        cfg.theme_style = crate::config::ThemeStyle::Grayscale;
         let snap_std = build_dashboard_snapshot(&m, &hist, &cfg);
         assert!(!snap_std.high_contrast_borders);
+        assert_eq!(snap_std.theme_style, graphics::ThemeStyle::Grayscale);
         assert_eq!(snap.history.cpu_load.len(), 2);
         assert_eq!(snap.history.cpu_temp_c.len(), 2);
         assert_eq!(snap.memory.pressure_pct, Some(24));

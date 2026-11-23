@@ -183,6 +183,43 @@ impl TextAlign {
 // Dynamic Dark & Light Mode System Color Palette
 // ============================================================================
 
+/// Stroke dash styles used to distinguish multi-series chart curves (especially in Grayscale mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+    DashDot,
+}
+
+impl LineStyle {
+    pub fn dash_pattern(self) -> &'static [f64] {
+        match self {
+            Self::Solid => &[],
+            Self::Dashed => &[5.0, 3.8],
+            Self::Dotted => &[0.6, 3.4],
+            Self::DashDot => &[5.5, 3.2, 0.6, 3.2],
+        }
+    }
+}
+
+unsafe fn is_dark_drawing_appearance(label: Id) -> bool {
+    unsafe {
+        if let Some(cs_cls) = Class::get("NSColorSpace") {
+            let srgb_cs: Id = msg_send![cs_cls, sRGBColorSpace];
+            if !srgb_cs.is_null() {
+                let converted: Id = msg_send![label, colorUsingColorSpace: srgb_cs];
+                if !converted.is_null() {
+                    let r: f64 = msg_send![converted, redComponent];
+                    return r > 0.5;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Dynamic macOS `NSColor` palette that resolves automatically for both
 /// Light Aqua and Dark Aqua menu appearances.
 #[derive(Clone, Copy)]
@@ -218,16 +255,22 @@ pub struct ThemeColors {
     pub grid_line: Id,
     pub pill_bg: Id,
     pub high_contrast: bool,
+    pub grayscale: bool,
 }
 
 impl ThemeColors {
     /// Fetches autoreleased dynamic macOS system colors using standard border tokens.
     pub fn current() -> Self {
-        Self::for_contrast(false)
+        Self::for_options(false, false)
     }
 
     /// Fetches autoreleased dynamic macOS system colors with standard or high-contrast borders.
     pub fn for_contrast(high_contrast: bool) -> Self {
+        Self::for_options(high_contrast, false)
+    }
+
+    /// Fetches autoreleased dynamic macOS system colors for contrast and theme style options.
+    pub fn for_options(high_contrast: bool, grayscale: bool) -> Self {
         unsafe {
             let cls = Class::get("NSColor").expect("NSColor class");
             let label: Id = msg_send![cls, labelColor];
@@ -235,16 +278,49 @@ impl ThemeColors {
             let tertiary_label: Id = msg_send![cls, tertiaryLabelColor];
             let separator: Id = msg_send![cls, separatorColor];
 
-            let blue: Id = msg_send![cls, systemBlueColor];
-            let teal: Id = msg_send![cls, systemTealColor];
-            let green: Id = msg_send![cls, systemGreenColor];
-            let orange: Id = msg_send![cls, systemOrangeColor];
-            let red: Id = msg_send![cls, systemRedColor];
-            let purple: Id = msg_send![cls, systemPurpleColor];
-            let indigo: Id = msg_send![cls, systemIndigoColor];
-            let yellow: Id = msg_send![cls, systemYellowColor];
-            let amber: Id =
-                msg_send![cls, colorWithSRGBRed:0.95f64 green:0.66f64 blue:0.10f64 alpha:1.0f64];
+            let (blue, teal, green, orange, red, purple, indigo, yellow, amber) = if grayscale {
+                let dark = is_dark_drawing_appearance(label);
+                let g = |v: f64| -> Id {
+                    msg_send![cls, colorWithSRGBRed:v green:v blue:v alpha:1.0f64]
+                };
+                if dark {
+                    (
+                        g(0.90), // blue
+                        g(0.56), // teal
+                        g(0.74), // green
+                        g(0.84), // orange
+                        g(0.96), // red
+                        g(0.48), // purple
+                        g(0.62), // indigo
+                        g(0.80), // yellow
+                        g(0.68), // amber
+                    )
+                } else {
+                    (
+                        g(0.18), // blue
+                        g(0.52), // teal
+                        g(0.34), // green
+                        g(0.24), // orange
+                        g(0.10), // red
+                        g(0.60), // purple
+                        g(0.46), // indigo
+                        g(0.28), // yellow
+                        g(0.40), // amber
+                    )
+                }
+            } else {
+                let blue: Id = msg_send![cls, systemBlueColor];
+                let teal: Id = msg_send![cls, systemTealColor];
+                let green: Id = msg_send![cls, systemGreenColor];
+                let orange: Id = msg_send![cls, systemOrangeColor];
+                let red: Id = msg_send![cls, systemRedColor];
+                let purple: Id = msg_send![cls, systemPurpleColor];
+                let indigo: Id = msg_send![cls, systemIndigoColor];
+                let yellow: Id = msg_send![cls, systemYellowColor];
+                let amber: Id =
+                    msg_send![cls, colorWithSRGBRed:0.95f64 green:0.66f64 blue:0.10f64 alpha:1.0f64];
+                (blue, teal, green, orange, red, purple, indigo, yellow, amber)
+            };
 
             let (
                 card_fill_a,
@@ -303,6 +379,7 @@ impl ThemeColors {
                 grid_line,
                 pill_bg,
                 high_contrast,
+                grayscale,
             }
         }
     }
@@ -459,6 +536,41 @@ pub unsafe fn draw_text(text: &str, rect: Rect, font: Id, color: Id, align: Text
     }
 }
 
+unsafe fn apply_line_style(path: Id, style: LineStyle) {
+    let pattern = style.dash_pattern();
+    if !pattern.is_empty() {
+        unsafe {
+            let _: () = msg_send![
+                path,
+                setLineDash: pattern.as_ptr()
+                count: pattern.len() as isize
+                phase: 0.0f64
+            ];
+        }
+    }
+}
+
+pub unsafe fn draw_line_swatch(
+    x: f64,
+    cy: f64,
+    width: f64,
+    line_width: f64,
+    color: Id,
+    style: LineStyle,
+) {
+    unsafe {
+        let bp_cls = Class::get("NSBezierPath").expect("NSBezierPath");
+        let path: Id = msg_send![bp_cls, bezierPath];
+        let _: () = msg_send![path, setLineWidth: line_width];
+        let _: () = msg_send![path, setLineCapStyle: NS_LINE_CAP_ROUND];
+        apply_line_style(path, style);
+        let _: () = msg_send![path, moveToPoint: NSPoint { x, y: cy }];
+        let _: () = msg_send![path, lineToPoint: NSPoint { x: x + width, y: cy }];
+        let _: () = msg_send![color, setStroke];
+        let _: () = msg_send![path, stroke];
+    }
+}
+
 /// Draws a smooth anti-aliased line + vertical gradient area fill beneath a normalized series.
 pub unsafe fn draw_area_series(
     points: &[Point],
@@ -467,6 +579,29 @@ pub unsafe fn draw_area_series(
     stroke_width: f64,
     top_alpha: f64,
     bottom_alpha: f64,
+) {
+    unsafe {
+        draw_area_series_styled(
+            points,
+            baseline_y,
+            stroke_color,
+            stroke_width,
+            top_alpha,
+            bottom_alpha,
+            LineStyle::Solid,
+        );
+    }
+}
+
+/// Draws a smooth anti-aliased styled line + optional vertical gradient area fill beneath a normalized series.
+pub unsafe fn draw_area_series_styled(
+    points: &[Point],
+    baseline_y: f64,
+    stroke_color: Id,
+    stroke_width: f64,
+    top_alpha: f64,
+    bottom_alpha: f64,
+    style: LineStyle,
 ) {
     if points.len() < 2 {
         return;
@@ -498,12 +633,24 @@ pub unsafe fn draw_area_series(
         }
 
         // Stroke crisp polyline on top
-        draw_line_series(points, stroke_color, stroke_width);
+        draw_line_series_styled(points, stroke_color, stroke_width, style);
     }
 }
 
-/// Draws a smooth anti-aliased polyline for a normalized series.
+/// Draws a smooth anti-aliased solid polyline for a normalized series.
 pub unsafe fn draw_line_series(points: &[Point], stroke_color: Id, stroke_width: f64) {
+    unsafe {
+        draw_line_series_styled(points, stroke_color, stroke_width, LineStyle::Solid);
+    }
+}
+
+/// Draws a smooth anti-aliased styled polyline (solid, dashed, dotted, dash-dot) for a normalized series.
+pub unsafe fn draw_line_series_styled(
+    points: &[Point],
+    stroke_color: Id,
+    stroke_width: f64,
+    style: LineStyle,
+) {
     if points.len() < 2 {
         return;
     }
@@ -513,6 +660,7 @@ pub unsafe fn draw_line_series(points: &[Point], stroke_color: Id, stroke_width:
         let _: () = msg_send![line, setLineWidth: stroke_width];
         let _: () = msg_send![line, setLineCapStyle: NS_LINE_CAP_ROUND];
         let _: () = msg_send![line, setLineJoinStyle: NS_LINE_JOIN_ROUND];
+        apply_line_style(line, style);
         let _: () = msg_send![line, moveToPoint: NSPoint { x: points[0].x, y: points[0].y }];
         for p in &points[1..] {
             let _: () = msg_send![line, lineToPoint: NSPoint { x: p.x, y: p.y }];
