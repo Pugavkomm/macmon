@@ -513,6 +513,10 @@ pub const FORECAST_CHART_BOX_H: f64 = 62.0;
 pub const FORECAST_XAXIS_H: f64 = 10.0;
 pub const FORECAST_FOOTER_H: f64 = 13.0;
 
+// Apple Silicon Die Floorplan & Anomaly Radar card internal geometry
+pub const DIE_PACKAGE_H: f64 = 122.0;
+pub const DIE_DIAG_H: f64 = 34.0;
+
 /// Returns whether the Forecast card should render the secondary CPU Temp comparison chart.
 pub fn has_forecast_temp_chart(snapshot: &DashboardSnapshot) -> bool {
     snapshot.forecast.cpu_temp_c.is_some()
@@ -627,6 +631,14 @@ pub fn card_height(kind: CardKind, snapshot: &DashboardSnapshot) -> f64 {
                 }
             }
             h += 6.0 + FORECAST_FOOTER_H;
+            h.ceil()
+        }
+
+        CardKind::SiliconDie => {
+            if !vis.show_silicon_die {
+                return 0.0;
+            }
+            let h = vertical_chrome + SECTION_HEADER_H + 6.0 + DIE_PACKAGE_H + 6.0 + DIE_DIAG_H;
             h.ceil()
         }
     }

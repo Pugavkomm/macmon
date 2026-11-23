@@ -5,12 +5,14 @@ extern crate objc;
 mod autostart;
 mod battery;
 mod config;
+mod diagnostics;
 mod forecast;
 mod graphics;
 mod history;
 mod metrics;
 mod processes;
 mod purge;
+mod report;
 mod tray;
 
 use config::AppConfig;
@@ -38,7 +40,8 @@ fn print_help() {
              -v, --version              Print version information\n    \
              --once                     Print current system metrics once to stdout and exit\n    \
              --purge                    Purge inactive memory and disk cache, then exit\n    \
-             --render-preview <DIR>     Render Dark & Light Mode dashboard PNG previews into <DIR>\n\n\
+             --render-preview <DIR>     Render Dark & Light Mode dashboard PNG previews into <DIR>\n    \
+             --report [PATH]            Export self-contained HTML + SVG diagnostic report (default: ~/Desktop)\n\n\
          MENU BAR USAGE:\n    \
              Runs natively in the macOS menu bar with a Retina mini-graph widget\n    \
              and live CoreGraphics charts, per-core bars, expanded thermals, and\n    \
@@ -324,6 +327,25 @@ fn print_once() {
         horizon_mins,
     );
 
+    let diag_state = if cfg.silicon_die_enabled { "ON" } else { "OFF" };
+    let mut diag_engine = diagnostics::DiagnosticsEngine::new();
+    let diag_input = tray::diagnostics_input_from_metrics(&m, &procs, None);
+    diag_engine.push_sample(&diag_input, cfg.interval_secs.max(1) as f32);
+    let diag = diag_engine.report();
+    let hr_str = diag
+        .thermal_headroom_c
+        .map(|h| format!("{:.1} °C", h))
+        .unwrap_or_else(|| "N/A".to_string());
+    println!("\n[SILICON DIAGNOSTICS]");
+    println!(
+        "Die & Radar:     {} (Workload: {}, Efficiency: {}/100, Headroom: {}, Risk: {})",
+        diag_state,
+        diag.workload.label(),
+        diag.efficiency_score,
+        hr_str,
+        diag.throttle_risk.label(),
+    );
+
     println!("======================================\n");
 }
 
@@ -399,30 +421,29 @@ fn seed_history_from_live(live: &SystemMetrics) -> MetricsHistory {
     history
 }
 
-fn run_render_preview(out_dir: &Path) -> Result<(), String> {
-    with_autorelease_pool(|| unsafe {
-        if let Some(app_cls) = Class::get("NSApplication") {
-            let app: Id = msg_send![app_cls, sharedApplication];
-            // NSApplicationActivationPolicyProhibited (2) so headless CLI never flashes Dock icon
-            let _: () = msg_send![app, setActivationPolicy: 2isize];
-        }
-    });
-
-    let mut collector = Collector::new();
+fn build_seeded_experimental_snapshot(
+    collector: &mut Collector,
+    cfg: &AppConfig,
+) -> DashboardSnapshot {
     let live = collector.sample(250);
-    let cfg = AppConfig::default();
 
-    let snapshot = if !live.all_cores().is_empty() && live.cpu_temp.is_some() {
+    if !live.all_cores().is_empty() && live.cpu_temp.is_some() {
         let hist = seed_history_from_live(&live);
-        let mut s = build_dashboard_snapshot(&live, &hist, &cfg);
+        let mut s = build_dashboard_snapshot(&live, &hist, cfg);
         let mut ps = processes::ProcessSampler::new();
         let procs = ps.sample_blocking(250, 5);
         tray::sync_dashboard_processes(&mut s, &procs, false);
-        let forecast_engine = forecast::ForecastEngine::seed_demo_from_live(
-            tray::forecast_input_from_metrics(&live),
-        );
+
+        let forecast_engine =
+            forecast::ForecastEngine::seed_demo_from_live(tray::forecast_input_from_metrics(&live));
         tray::sync_dashboard_forecast(&mut s, &forecast_engine, cfg.forecast_enabled);
         s.visibility.show_forecast = cfg.forecast_enabled;
+
+        let f_temp = s.forecast.cpu_temp_c.as_ref().map(|t| t.predicted_5m);
+        let diag_input = tray::diagnostics_input_from_metrics(&live, &procs, f_temp);
+        let diag_engine = diagnostics::DiagnosticsEngine::seed_demo_from_live(&diag_input);
+        tray::sync_dashboard_diagnostics(&mut s, &diag_engine, cfg.silicon_die_enabled);
+        s.visibility.show_silicon_die = cfg.silicon_die_enabled;
         s
     } else {
         // Fallback when IOReport/SMC is unavailable (e.g. sandboxed CI):
@@ -438,6 +459,8 @@ fn run_render_preview(out_dir: &Path) -> Result<(), String> {
         if let Some(up) = live.uptime_secs {
             snap.uptime_secs = Some(up);
         }
+        snap.temp_scale = tray::temp_scale_from_unit(cfg.temp_unit);
+
         let forecast_engine =
             forecast::ForecastEngine::seed_demo_from_live(forecast::ForecastSampleInput {
                 cpu_load_pct: snap.cpu_load_pct,
@@ -447,8 +470,71 @@ fn run_render_preview(out_dir: &Path) -> Result<(), String> {
             });
         tray::sync_dashboard_forecast(&mut snap, &forecast_engine, cfg.forecast_enabled);
         snap.visibility.show_forecast = cfg.forecast_enabled;
+
+        let p_core_max = snap
+            .cores
+            .iter()
+            .filter(|c| !c.is_efficiency())
+            .map(|c| c.load_pct)
+            .fold(0.0_f32, f32::max);
+        let e_cores: Vec<f32> = snap
+            .cores
+            .iter()
+            .filter(|c| c.is_efficiency())
+            .map(|c| c.load_pct)
+            .collect();
+        let e_core_avg = if e_cores.is_empty() {
+            snap.cpu_load_pct
+        } else {
+            e_cores.iter().sum::<f32>() / e_cores.len() as f32
+        };
+        let diag_input = diagnostics::DiagnosticsInput {
+            cpu_load_pct: snap.cpu_load_pct,
+            p_core_max_pct: p_core_max,
+            e_core_avg_pct: e_core_avg,
+            gpu_load_pct: snap.gpu_load_pct,
+            cpu_temp_c: snap.cpu_temp_c,
+            cpu_temp_peak_c: snap.cpu_temp_peak_c,
+            forecast_temp_5m_c: snap.forecast.cpu_temp_c.as_ref().map(|t| t.predicted_5m),
+            soc_power_w: snap.activity.soc_power_w,
+            gpu_power_w: snap.activity.gpu_power_w,
+            ane_power_w: snap.activity.ane_power_w,
+            ram_pressure_pct: snap.memory.pressure_pct,
+            swap_used_mb: snap.memory.swap_used_mb,
+            disk_total_bps: snap.activity.disk_read_bps + snap.activity.disk_write_bps,
+            net_total_bps: snap.activity.net_in_bps + snap.activity.net_out_bps,
+            top_cpu_process: snap.top_cpu_processes.first().map(|p| p.name.clone()),
+            top_ram_process: snap.top_ram_processes.first().map(|p| p.name.clone()),
+        };
+        let diag_engine = diagnostics::DiagnosticsEngine::seed_demo_from_live(&diag_input);
+        tray::sync_dashboard_diagnostics(&mut snap, &diag_engine, cfg.silicon_die_enabled);
+        snap.visibility.show_silicon_die = cfg.silicon_die_enabled;
         snap
-    };
+    }
+}
+
+fn run_export_report(out_path: Option<PathBuf>) -> Result<(), String> {
+    let cfg = AppConfig::load();
+    let mut collector = Collector::new();
+    let snap = build_seeded_experimental_snapshot(&mut collector, &cfg);
+    let target = out_path.unwrap_or_else(report::default_report_path);
+    let saved = report::export_html_report(&snap, &target)?;
+    println!("Exported MacMon diagnostic report: {}", saved.display());
+    Ok(())
+}
+
+fn run_render_preview(out_dir: &Path) -> Result<(), String> {
+    with_autorelease_pool(|| unsafe {
+        if let Some(app_cls) = Class::get("NSApplication") {
+            let app: Id = msg_send![app_cls, sharedApplication];
+            // NSApplicationActivationPolicyProhibited (2) so headless CLI never flashes Dock icon
+            let _: () = msg_send![app, setActivationPolicy: 2isize];
+        }
+    });
+
+    let mut collector = Collector::new();
+    let cfg = AppConfig::default();
+    let snapshot = build_seeded_experimental_snapshot(&mut collector, &cfg);
 
     let dark_path = out_dir.join("preview_dark.png");
     let light_path = out_dir.join("preview_light.png");
@@ -534,6 +620,30 @@ fn main() {
                 }
                 if let Err(e) = run_render_preview(&dir) {
                     eprintln!("Error rendering previews: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--report" => {
+                let path = args
+                    .get(2)
+                    .filter(|s| !s.starts_with('-'))
+                    .map(PathBuf::from);
+                if let Err(e) = run_export_report(path) {
+                    eprintln!("Error exporting HTML report: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            arg if arg.starts_with("--report=") => {
+                let p = &arg["--report=".len()..];
+                let path = if p.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(p))
+                };
+                if let Err(e) = run_export_report(path) {
+                    eprintln!("Error exporting HTML report: {e}");
                     std::process::exit(1);
                 }
                 return;

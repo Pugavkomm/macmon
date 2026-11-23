@@ -151,6 +151,8 @@ pub struct AppConfig {
     pub theme_style: ThemeStyle,
     #[serde(default = "default_true")]
     pub forecast_enabled: bool,
+    #[serde(default = "default_true")]
+    pub silicon_die_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -165,6 +167,7 @@ impl Default for AppConfig {
             high_contrast_borders: true,
             theme_style: ThemeStyle::Default,
             forecast_enabled: true,
+            silicon_die_enabled: true,
         }
     }
 }
@@ -230,6 +233,7 @@ mod tests {
         assert!(cfg.high_contrast_borders);
         assert_eq!(cfg.theme_style, ThemeStyle::Default);
         assert!(cfg.forecast_enabled);
+        assert!(cfg.silicon_die_enabled);
     }
 
     #[test]
@@ -237,6 +241,7 @@ mod tests {
         let empty: AppConfig = serde_json::from_str("{}").expect("empty JSON should parse");
         assert_eq!(empty, AppConfig::default());
         assert!(empty.forecast_enabled);
+        assert!(empty.silicon_die_enabled);
 
         let partial = r#"{
             "style": "Detailed",
@@ -270,6 +275,7 @@ mod tests {
         assert!(cfg.high_contrast_borders);
         assert_eq!(cfg.theme_style, ThemeStyle::Default);
         assert!(cfg.forecast_enabled);
+        assert!(cfg.silicon_die_enabled);
     }
 
     #[test]
@@ -300,6 +306,7 @@ mod tests {
         assert!(cfg.high_contrast_borders);
         assert_eq!(cfg.theme_style, ThemeStyle::Default);
         assert!(cfg.forecast_enabled);
+        assert!(cfg.silicon_die_enabled);
     }
 
     #[test]
@@ -332,6 +339,7 @@ mod tests {
             high_contrast_borders: false,
             theme_style: ThemeStyle::Grayscale,
             forecast_enabled: false,
+            silicon_die_enabled: false,
         };
 
         let json = serde_json::to_string_pretty(&original).expect("serialize config");
@@ -342,6 +350,7 @@ mod tests {
         assert!(!parsed.high_contrast_borders);
         assert_eq!(parsed.theme_style, ThemeStyle::Grayscale);
         assert!(!parsed.forecast_enabled);
+        assert!(!parsed.silicon_die_enabled);
     }
 
     #[test]

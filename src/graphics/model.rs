@@ -64,6 +64,7 @@ pub struct RenderVisibility {
     pub show_activity: bool,
     pub show_processes: bool,
     pub show_forecast: bool,
+    pub show_silicon_die: bool,
 }
 
 impl Default for RenderVisibility {
@@ -76,6 +77,7 @@ impl Default for RenderVisibility {
             show_activity: true,
             show_processes: true,
             show_forecast: false,
+            show_silicon_die: false,
         }
     }
 }
@@ -267,6 +269,9 @@ pub struct DashboardSnapshot {
     // 5-Minute Forecast & Comparison
     pub forecast: ForecastSnapshot,
 
+    // Silicon Die & Z-Score Anomaly Diagnostics
+    pub diagnostics: DiagnosticsSnapshot,
+
     // Rolling histories
     pub history: HistorySeries,
 
@@ -298,6 +303,7 @@ impl Default for DashboardSnapshot {
             top_ram_processes: Vec::new(),
             processes_warming_up: false,
             forecast: ForecastSnapshot::default(),
+            diagnostics: DiagnosticsSnapshot::default(),
             history: HistorySeries::default(),
             visibility: RenderVisibility::default(),
             temp_scale: TempScale::Celsius,
@@ -307,7 +313,30 @@ impl Default for DashboardSnapshot {
     }
 }
 
-/// Identifies each of the 7 custom `NSView` dashboard cards.
+/// Exportable anomaly badge for the Silicon Die card and HTML diagnostic report.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AnomalyBadgeSnapshot {
+    pub label: String,
+    pub detail: String,
+    pub severity: u8, // 0=Info, 1=Warning, 2=Critical
+    pub age_secs: u32,
+}
+
+/// Live workload, thermal headroom, efficiency score, and anomaly radar state.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiagnosticsSnapshot {
+    pub enabled: bool,
+    pub workload_label: String,
+    pub workload_level: u8, // 0=calm, 1=active, 2=warn, 3=critical
+    pub thermal_headroom_c: Option<f32>,
+    pub throttle_risk: u8, // 0=Optimal, 1=Warm, 2=Throttling Risk
+    pub efficiency_score: u8, // 0..100
+    pub active_anomalies: usize,
+    pub latest_anomaly: Option<AnomalyBadgeSnapshot>,
+    pub anomalies: Vec<AnomalyBadgeSnapshot>,
+}
+
+/// Identifies each of the 8 custom `NSView` dashboard cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(isize)]
 pub enum CardKind {
@@ -318,10 +347,11 @@ pub enum CardKind {
     Activity = 4,
     Processes = 5,
     Forecast = 6,
+    SiliconDie = 7,
 }
 
 impl CardKind {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     pub const ALL: [CardKind; Self::COUNT] = [
         CardKind::Header,
@@ -331,6 +361,7 @@ impl CardKind {
         CardKind::Activity,
         CardKind::Processes,
         CardKind::Forecast,
+        CardKind::SiliconDie,
     ];
 
     pub fn as_tag(self) -> isize {
@@ -346,6 +377,7 @@ impl CardKind {
             4 => Some(CardKind::Activity),
             5 => Some(CardKind::Processes),
             6 => Some(CardKind::Forecast),
+            7 => Some(CardKind::SiliconDie),
             _ => None,
         }
     }
@@ -358,6 +390,7 @@ impl CardKind {
             CardKind::Activity => vis.show_activity,
             CardKind::Processes => vis.show_processes,
             CardKind::Forecast => vis.show_forecast,
+            CardKind::SiliconDie => vis.show_silicon_die,
         }
     }
 }
@@ -587,6 +620,7 @@ impl DashboardSnapshot {
             ],
             processes_warming_up: false,
             forecast: ForecastSnapshot::default(),
+            diagnostics: DiagnosticsSnapshot::default(),
             history: HistorySeries {
                 cpu_load,
                 p_core_load,
@@ -755,6 +789,30 @@ impl DashboardSnapshot {
             },
         };
 
+        snap
+    }
+
+    /// Reference Apple M4 snapshot with both 5-Min Forecast and Silicon Die & Radar enabled.
+    pub fn sample_apple_m4_experimental() -> Self {
+        let mut snap = Self::sample_apple_m4_with_forecast();
+        snap.visibility.show_silicon_die = true;
+        let spike = AnomalyBadgeSnapshot {
+            label: "CPU Spike".to_string(),
+            detail: "CPU 78% (rustc)".to_string(),
+            severity: 1,
+            age_secs: 28,
+        };
+        snap.diagnostics = DiagnosticsSnapshot {
+            enabled: true,
+            workload_label: "Balanced".to_string(),
+            workload_level: 1,
+            thermal_headroom_c: Some(47.0),
+            throttle_risk: 0,
+            efficiency_score: 91,
+            active_anomalies: 1,
+            latest_anomaly: Some(spike.clone()),
+            anomalies: vec![spike],
+        };
         snap
     }
 }

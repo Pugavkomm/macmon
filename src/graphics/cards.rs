@@ -10,11 +10,11 @@ use super::layout::{
     PressureLevel, Rect, ThermalLevel, ACTIVITY_BAT_HEALTH_H, ACTIVITY_HW_ROW_H, ACTIVITY_IO_GAP,
     ACTIVITY_IO_ROW_H, ACTIVITY_POWER_SPARK_H, ACTIVITY_RAILS_H, CARD_OUTER_X, CARD_OUTER_Y,
     CARD_PAD_X, CARD_PAD_Y, CARD_WIDTH, CONTENT_X, CPU_CHART_BOX_H, CPU_FALLBACK_BAR_H,
-    CPU_PER_CORE_HEADER_H, FORECAST_CHART_BOX_H, FORECAST_FOOTER_H, FORECAST_TILES_H,
-    FORECAST_XAXIS_H, LEGEND_ROW_H, MAX_DISPLAYED_PROCESSES, MAX_DISPLAYED_SENSORS, MEM_BAR_H,
-    MEM_CHART_BOX_H, MEM_LEGEND_H, MEM_SWAP_ROW_H, PROCESS_ROW_GAP, PROCESS_ROW_H,
-    PROCESS_SUBHEADER_H, SECTION_HEADER_H, SENSOR_FALLBACK_H, SENSOR_ROW_GAP, SENSOR_ROW_H,
-    THERMAL_CHART_BOX_H,
+    CPU_PER_CORE_HEADER_H, DIE_DIAG_H, DIE_PACKAGE_H, FORECAST_CHART_BOX_H, FORECAST_FOOTER_H,
+    FORECAST_TILES_H, FORECAST_XAXIS_H, LEGEND_ROW_H, MAX_DISPLAYED_PROCESSES,
+    MAX_DISPLAYED_SENSORS, MEM_BAR_H, MEM_CHART_BOX_H, MEM_LEGEND_H, MEM_SWAP_ROW_H,
+    PROCESS_ROW_GAP, PROCESS_ROW_H, PROCESS_SUBHEADER_H, SECTION_HEADER_H, SENSOR_FALLBACK_H,
+    SENSOR_ROW_GAP, SENSOR_ROW_H, THERMAL_CHART_BOX_H,
 };
 use super::model::{
     format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
@@ -246,6 +246,7 @@ pub(crate) unsafe fn draw_card(
             CardKind::Activity => draw_activity_card(s, wl, view_h, c),
             CardKind::Processes => draw_processes_card(s, wl, view_h, c),
             CardKind::Forecast => draw_forecast_card(s, wl, view_h, c),
+            CardKind::SiliconDie => draw_silicon_die_card(s, wl, view_h, c),
         }
     }
 }
@@ -2561,5 +2562,555 @@ unsafe fn draw_forecast_comparison_chart(
             c.tertiary_label,
             TextAlign::Right,
         );
+    }
+}
+
+// ============================================================================
+// Card 8 — Live Apple Silicon SoC Die Floorplan & Anomaly Radar
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_die_core_bank(
+    box_rect: Rect,
+    title: &str,
+    cores: &[&super::model::CoreSample],
+    is_eff: bool,
+    c: &ThemeColors,
+) {
+    unsafe {
+        fill_and_stroke_rounded_rect(box_rect, 4.5, c.pill_bg, c.sub_border, 0.5);
+
+        let hdr_font = ns_font(7.0, FONT_WEIGHT_BOLD, false);
+        let avg_load = if cores.is_empty() {
+            0.0
+        } else {
+            cores.iter().map(|cr| cr.load_pct.clamp(0.0, 100.0)).sum::<f32>() / cores.len() as f32
+        };
+        draw_text(
+            title,
+            Rect::new(box_rect.x + 4.0, box_rect.y + 1.5, box_rect.w * 0.6, 9.0),
+            hdr_font,
+            c.tertiary_label,
+            TextAlign::Left,
+        );
+        draw_text(
+            &format!("{:.0}%", avg_load.round()),
+            Rect::new(
+                box_rect.x + box_rect.w * 0.55,
+                box_rect.y + 1.5,
+                box_rect.w * 0.45 - 4.0,
+                9.0,
+            ),
+            ns_font(7.0, FONT_WEIGHT_SEMIBOLD, true),
+            c.secondary_label,
+            TextAlign::Right,
+        );
+
+        if cores.is_empty() {
+            return;
+        }
+
+        let gx = box_rect.x + 3.5;
+        let gy = box_rect.y + 11.0;
+        let gw = (box_rect.w - 7.0).max(10.0);
+        let gh = (box_rect.h - 14.0).max(8.0);
+
+        let n = cores.len();
+        let rows = if n > 6 { 2 } else { 1 };
+        let cols = n.div_ceil(rows);
+        let gap_x = if cols > 6 { 1.8 } else { 2.5 };
+        let gap_y = 2.0;
+        let tile_w = ((gw - gap_x * (cols.saturating_sub(1) as f64)) / cols as f64).max(6.0);
+        let tile_h = ((gh - gap_y * (rows.saturating_sub(1) as f64)) / rows as f64).max(6.0);
+
+        let lbl_font = ns_font(if rows == 1 { 6.8 } else { 5.8 }, FONT_WEIGHT_BOLD, false);
+        let val_font = ns_font(6.8, FONT_WEIGHT_SEMIBOLD, true);
+
+        for (i, core) in cores.iter().enumerate() {
+            let r = i / cols;
+            let col = i % cols;
+            let tx = gx + col as f64 * (tile_w + gap_x);
+            let ty = gy + r as f64 * (tile_h + gap_y);
+            let tile_rect = Rect::new(tx, ty, tile_w, tile_h);
+
+            let load = core.load_pct.clamp(0.0, 100.0);
+            let accent = if c.grayscale {
+                if is_eff {
+                    c.teal
+                } else {
+                    c.blue
+                }
+            } else if is_eff {
+                if load >= 80.0 {
+                    c.green
+                } else {
+                    c.teal
+                }
+            } else if load >= 85.0 {
+                c.orange
+            } else if load >= 60.0 {
+                c.indigo
+            } else {
+                c.blue
+            };
+
+            let fill_alpha = 0.11 + (load as f64 / 100.0) * 0.36;
+            let border_alpha = if c.high_contrast { 0.56 } else { 0.32 };
+            fill_and_stroke_rounded_rect(
+                tile_rect,
+                3.0,
+                ThemeColors::with_alpha(accent, fill_alpha),
+                ThemeColors::with_alpha(accent, border_alpha),
+                if c.high_contrast { 0.65 } else { 0.5 },
+            );
+
+            if rows == 1 && tile_h >= 20.0 {
+                draw_text(
+                    &core.label,
+                    Rect::new(tx + 0.5, ty + 2.0, tile_w - 1.0, 9.0),
+                    lbl_font,
+                    c.label,
+                    TextAlign::Center,
+                );
+                draw_text(
+                    &format!("{:.0}%", load.round()),
+                    Rect::new(tx + 0.5, ty + 11.5, tile_w - 1.0, 9.0),
+                    val_font,
+                    c.secondary_label,
+                    TextAlign::Center,
+                );
+            } else {
+                draw_text(
+                    &core.label,
+                    Rect::new(tx + 0.5, ty + (tile_h - 8.0) * 0.5, tile_w - 1.0, 8.0),
+                    lbl_font,
+                    c.label,
+                    TextAlign::Center,
+                );
+            }
+        }
+    }
+}
+
+unsafe fn draw_silicon_die_card(
+    s: &DashboardSnapshot,
+    wl: CardWidthLayout,
+    view_h: f64,
+    c: &ThemeColors,
+) {
+    unsafe {
+        draw_card_surface(wl, view_h, c);
+
+        let mut y = CARD_OUTER_Y + CARD_PAD_Y;
+        let header_font = ns_font(9.5, FONT_WEIGHT_BOLD, false);
+        let pill_font = ns_font(8.5, FONT_WEIGHT_SEMIBOLD, true);
+
+        draw_text(
+            "SILICON DIE LIVE",
+            Rect::new(CONTENT_X, y + 0.5, 118.0, SECTION_HEADER_H),
+            header_font,
+            c.secondary_label,
+            TextAlign::Left,
+        );
+
+        let wl_label = if s.diagnostics.enabled && !s.diagnostics.workload_label.is_empty() {
+            s.diagnostics.workload_label.as_str()
+        } else {
+            "Active"
+        };
+        let wl_col = match s.diagnostics.workload_level {
+            0 => c.teal,
+            1 => c.blue,
+            2 => c.orange,
+            _ => c.red,
+        };
+        let wl_w = draw_pill_badge_right(
+            wl_label,
+            wl.content_right,
+            y - 0.75,
+            15.5,
+            pill_font,
+            ThemeColors::with_alpha(wl_col, 0.14),
+            c.accent_border(wl_col),
+            c.pill_border_w,
+            c.label,
+            Some(wl_col),
+        );
+
+        let eff = s.diagnostics.efficiency_score;
+        let eff_col = if eff >= 80 {
+            c.green
+        } else if eff >= 55 {
+            c.amber
+        } else {
+            c.red
+        };
+        let eff_txt = format!("EFF {}", eff);
+        let _ = draw_pill_badge_right(
+            &eff_txt,
+            wl.content_right - wl_w - 5.0,
+            y - 0.75,
+            15.5,
+            pill_font,
+            ThemeColors::with_alpha(eff_col, 0.14),
+            c.accent_border(eff_col),
+            c.pill_border_w,
+            c.label,
+            None,
+        );
+
+        y += SECTION_HEADER_H + 6.0;
+
+        // 1. Etched Apple Silicon SoC Package Floorplan
+        let pkg_rect = Rect::new(CONTENT_X, y, wl.content_w, DIE_PACKAGE_H);
+        fill_and_stroke_rounded_rect(pkg_rect, 7.0, c.chart_bg, c.sub_border, c.sub_border_w);
+
+        // Subtle package contact pins along left and right edges
+        let pin_col = ThemeColors::with_alpha(c.label, if c.high_contrast { 0.24 } else { 0.14 });
+        for i in 0..6 {
+            let py = pkg_rect.y + 13.0 + i as f64 * 18.0;
+            fill_rounded_rect(Rect::new(pkg_rect.x - 1.0, py, 2.2, 4.0), 0.8, pin_col);
+            fill_rounded_rect(
+                Rect::new(pkg_rect.right() - 1.2, py, 2.2, 4.0),
+                0.8,
+                pin_col,
+            );
+        }
+
+        let die_x = pkg_rect.x + 5.0;
+        let die_y = pkg_rect.y + 5.0;
+        let die_w = pkg_rect.w - 10.0;
+        let top_h = 80.0;
+        let cpu_w = ((die_w - 4.5) * 0.56).floor();
+        let right_x = die_x + cpu_w + 4.5;
+        let right_w = die_w - cpu_w - 4.5;
+
+        let p_cores: Vec<&super::model::CoreSample> =
+            s.cores.iter().filter(|cr| !cr.is_efficiency()).collect();
+        let e_cores: Vec<&super::model::CoreSample> =
+            s.cores.iter().filter(|cr| cr.is_efficiency()).collect();
+
+        if p_cores.is_empty() && e_cores.is_empty() {
+            // x86_64 / fallback single CPU complex
+            let cpu_rect = Rect::new(die_x, die_y, cpu_w, top_h);
+            let cpu_fill_a = 0.10 + (s.cpu_load_pct.clamp(0.0, 100.0) as f64 / 100.0) * 0.26;
+            fill_and_stroke_rounded_rect(
+                cpu_rect,
+                5.0,
+                ThemeColors::with_alpha(c.blue, cpu_fill_a),
+                c.accent_border(c.blue),
+                c.sub_border_w,
+            );
+            draw_text(
+                "CPU COMPLEX",
+                Rect::new(cpu_rect.x + 6.0, cpu_rect.y + 5.0, cpu_w - 12.0, 10.0),
+                ns_font(7.5, FONT_WEIGHT_BOLD, false),
+                c.tertiary_label,
+                TextAlign::Left,
+            );
+            draw_text(
+                &format!("{:.0}%", s.cpu_load_pct.clamp(0.0, 100.0)),
+                Rect::new(cpu_rect.x + 6.0, cpu_rect.y + 28.0, cpu_w - 12.0, 20.0),
+                ns_font(16.0, FONT_WEIGHT_BOLD, true),
+                c.label,
+                TextAlign::Center,
+            );
+            let sub_t = s
+                .cpu_temp_c
+                .map(|t| s.temp_scale.format_temp(t))
+                .unwrap_or_else(|| "Active".to_string());
+            draw_text(
+                &sub_t,
+                Rect::new(cpu_rect.x + 6.0, cpu_rect.y + 54.0, cpu_w - 12.0, 12.0),
+                ns_font(8.5, FONT_WEIGHT_MEDIUM, true),
+                c.secondary_label,
+                TextAlign::Center,
+            );
+        } else {
+            let bank_h = 38.5;
+            draw_die_core_bank(
+                Rect::new(die_x, die_y, cpu_w, bank_h),
+                "P-CORES",
+                &p_cores,
+                false,
+                c,
+            );
+            draw_die_core_bank(
+                Rect::new(die_x, die_y + bank_h + 3.0, cpu_w, bank_h),
+                "E-CORES",
+                &e_cores,
+                true,
+                c,
+            );
+        }
+
+        // Right-top: GPU CORES silicon block
+        let gpu_box = Rect::new(right_x, die_y, right_w, 48.0);
+        let gpu_a = 0.09 + (s.gpu_load_pct.clamp(0.0, 100.0) as f64 / 100.0) * 0.25;
+        fill_and_stroke_rounded_rect(
+            gpu_box,
+            4.5,
+            ThemeColors::with_alpha(c.purple, gpu_a),
+            c.accent_border(c.purple),
+            c.sub_border_w,
+        );
+        // Subtle 4x2 shader-core grid texture on right edge of GPU block
+        let cell_w = 5.5;
+        let cell_h = 5.0;
+        let tex_x0 = gpu_box.right() - 30.0;
+        let tex_y0 = gpu_box.y + 7.0;
+        let active_cells = ((s.gpu_load_pct.clamp(0.0, 100.0) / 100.0) * 8.0).round() as usize;
+        for idx in 0..8 {
+            let row = idx / 4;
+            let col = idx % 4;
+            let ca = if idx < active_cells { 0.45 } else { 0.14 };
+            fill_rounded_rect(
+                Rect::new(
+                    tex_x0 + col as f64 * (cell_w + 1.5),
+                    tex_y0 + row as f64 * (cell_h + 1.5),
+                    cell_w,
+                    cell_h,
+                ),
+                1.2,
+                ThemeColors::with_alpha(c.purple, ca),
+            );
+        }
+        draw_text(
+            "GPU CORES",
+            Rect::new(gpu_box.x + 5.0, gpu_box.y + 4.0, right_w - 38.0, 9.5),
+            ns_font(7.0, FONT_WEIGHT_BOLD, false),
+            c.tertiary_label,
+            TextAlign::Left,
+        );
+        let gpu_main = if s.gpu_freq_mhz > 0 {
+            format!(
+                "{:.0}% @ {:.1}G",
+                s.gpu_load_pct.clamp(0.0, 100.0),
+                s.gpu_freq_mhz as f64 / 1000.0
+            )
+        } else {
+            format!("{:.0}%", s.gpu_load_pct.clamp(0.0, 100.0))
+        };
+        draw_text(
+            &gpu_main,
+            Rect::new(gpu_box.x + 5.0, gpu_box.y + 18.0, right_w - 10.0, 13.0),
+            ns_font(10.0, FONT_WEIGHT_BOLD, true),
+            c.label,
+            TextAlign::Left,
+        );
+        let gpu_sub = match s.gpu_temp_c {
+            Some(gt) => format!("{:.1}W • {}", s.activity.gpu_power_w, s.temp_scale.format_temp(gt)),
+            None => format!("{:.1}W", s.activity.gpu_power_w),
+        };
+        draw_text(
+            &gpu_sub,
+            Rect::new(gpu_box.x + 5.0, gpu_box.y + 33.5, right_w - 10.0, 10.0),
+            ns_font(8.0, FONT_WEIGHT_MEDIUM, true),
+            c.secondary_label,
+            TextAlign::Left,
+        );
+
+        // Right-bottom: NEURAL ENGINE (ANE) silicon block
+        let ane_box = Rect::new(right_x, die_y + 51.0, right_w, 29.0);
+        let ane_active = s.activity.ane_power_w > 0.05;
+        let ane_a = if ane_active { 0.22 } else { 0.08 };
+        fill_and_stroke_rounded_rect(
+            ane_box,
+            4.5,
+            ThemeColors::with_alpha(c.teal, ane_a),
+            c.accent_border(c.teal),
+            c.sub_border_w,
+        );
+        draw_text(
+            "NEURAL ENGINE",
+            Rect::new(ane_box.x + 5.0, ane_box.y + 3.0, right_w - 42.0, 9.5),
+            ns_font(7.0, FONT_WEIGHT_BOLD, false),
+            c.tertiary_label,
+            TextAlign::Left,
+        );
+        draw_circle_dot(
+            ane_box.right() - 32.0,
+            ane_box.y + 7.5,
+            2.0,
+            if ane_active { c.teal } else { c.tertiary_label },
+        );
+        draw_text(
+            if ane_active { "Active" } else { "Idle" },
+            Rect::new(ane_box.right() - 28.0, ane_box.y + 3.0, 23.0, 9.5),
+            ns_font(7.0, FONT_WEIGHT_SEMIBOLD, false),
+            c.secondary_label,
+            TextAlign::Left,
+        );
+        draw_text(
+            &format!("ANE • {:.1}W", s.activity.ane_power_w),
+            Rect::new(ane_box.x + 5.0, ane_box.y + 14.5, right_w - 10.0, 11.0),
+            ns_font(8.5, FONT_WEIGHT_SEMIBOLD, true),
+            c.label,
+            TextAlign::Left,
+        );
+
+        // Bottom strip: UNIFIED MEMORY FABRIC
+        let mem_rect = Rect::new(die_x, die_y + 84.5, die_w, 27.5);
+        fill_rounded_rect(mem_rect, 4.5, c.pill_bg);
+        let ram_ratio = (s.memory.ram_pct.clamp(0.0, 100.0) as f64 / 100.0).clamp(0.0, 1.0);
+        if ram_ratio > 0.01 {
+            save_graphics_state();
+            clip_rounded_rect(mem_rect, 4.5);
+            fill_rounded_rect(
+                Rect::new(mem_rect.x, mem_rect.y, mem_rect.w * ram_ratio, mem_rect.h),
+                0.0,
+                ThemeColors::with_alpha(c.blue, 0.16),
+            );
+            restore_graphics_state();
+        }
+        super::objc_helpers::stroke_rounded_rect(mem_rect, 4.5, c.sub_border_w, c.sub_border);
+
+        draw_text(
+            "UNIFIED MEMORY FABRIC",
+            Rect::new(mem_rect.x + 5.0, mem_rect.y + 2.5, 130.0, 9.5),
+            ns_font(7.0, FONT_WEIGHT_BOLD, false),
+            c.tertiary_label,
+            TextAlign::Left,
+        );
+        let pres_txt = match s.memory.pressure_pct {
+            Some(p) => format!("{:.1}W • Pres {}%", s.activity.ram_power_w, p),
+            None => format!("{:.1}W", s.activity.ram_power_w),
+        };
+        draw_text(
+            &pres_txt,
+            Rect::new(mem_rect.x + 135.0, mem_rect.y + 2.5, mem_rect.w - 140.0, 9.5),
+            ns_font(7.5, FONT_WEIGHT_MEDIUM, true),
+            c.secondary_label,
+            TextAlign::Right,
+        );
+
+        let ram_main = format!(
+            "{:.1} / {:.1} GB ({:.0}%)",
+            s.memory.ram_used_gb,
+            s.memory.ram_total_gb,
+            s.memory.ram_pct.clamp(0.0, 100.0)
+        );
+        let vram_txt = s
+            .memory
+            .gpu_vram_in_use_gb
+            .map(|v| format!("VRAM {:.1}G", v))
+            .unwrap_or_default();
+        draw_text(
+            &ram_main,
+            Rect::new(mem_rect.x + 5.0, mem_rect.y + 13.5, mem_rect.w * 0.65, 11.0),
+            ns_font(8.5, FONT_WEIGHT_SEMIBOLD, true),
+            c.label,
+            TextAlign::Left,
+        );
+        if !vram_txt.is_empty() {
+            draw_text(
+                &vram_txt,
+                Rect::new(
+                    mem_rect.x + mem_rect.w * 0.65,
+                    mem_rect.y + 14.0,
+                    mem_rect.w * 0.35 - 5.0,
+                    10.5,
+                ),
+                ns_font(8.0, FONT_WEIGHT_MEDIUM, true),
+                c.tertiary_label,
+                TextAlign::Right,
+            );
+        }
+
+        y += DIE_PACKAGE_H + 6.0;
+
+        // 2. Thermal Headroom & Z-Score Anomaly Radar Strip
+        let diag_rect = Rect::new(CONTENT_X, y, wl.content_w, DIE_DIAG_H);
+        fill_and_stroke_rounded_rect(diag_rect, 5.0, c.chart_bg, c.sub_border, c.sub_border_w);
+
+        let row1_y = diag_rect.y + 3.5;
+        let headroom_str = match s.diagnostics.thermal_headroom_c {
+            Some(h) => format!("Headroom {:.0}°", s.temp_scale.convert_delta(h).round()),
+            None => "Headroom --".to_string(),
+        };
+        draw_text(
+            &headroom_str,
+            Rect::new(diag_rect.x + 6.0, row1_y, 84.0, 12.0),
+            ns_font(8.5, FONT_WEIGHT_SEMIBOLD, true),
+            c.label,
+            TextAlign::Left,
+        );
+
+        let (risk_txt, risk_col) = match s.diagnostics.throttle_risk {
+            2 => ("Throttling", c.red),
+            1 => ("Warm", c.amber),
+            _ => ("Optimal", c.green),
+        };
+        let risk_w = 68.0;
+        let risk_x = diag_rect.right() - risk_w - 6.0;
+        draw_circle_dot(risk_x + 3.0, row1_y + 6.0, 2.3, risk_col);
+        draw_text(
+            risk_txt,
+            Rect::new(risk_x + 8.0, row1_y + 0.5, risk_w - 8.0, 11.5),
+            ns_font(8.0, FONT_WEIGHT_SEMIBOLD, false),
+            c.secondary_label,
+            TextAlign::Left,
+        );
+
+        let bar_x = diag_rect.x + 92.0;
+        let bar_w = (risk_x - 6.0 - bar_x).max(20.0);
+        let track = Rect::new(bar_x, row1_y + 3.5, bar_w, 5.0);
+        fill_rounded_rect(track, 2.5, c.track_fill);
+        let hr_ratio = s
+            .diagnostics
+            .thermal_headroom_c
+            .map(|h| (h / 75.0).clamp(0.06, 1.0) as f64)
+            .unwrap_or(0.5);
+        fill_rounded_rect(
+            Rect::new(track.x, track.y, (track.w * hr_ratio).max(4.0), track.h),
+            2.5,
+            risk_col,
+        );
+        if c.high_contrast {
+            super::objc_helpers::stroke_rounded_rect(track, 2.5, 0.5, c.sub_border);
+        }
+
+        // Row 2: Z-Score Anomaly Radar readout
+        let row2_y = diag_rect.y + 18.0;
+        let alerts = s.diagnostics.active_anomalies;
+        let alert_cnt_str = if alerts == 1 {
+            "1 alert".to_string()
+        } else {
+            format!("{} alerts", alerts)
+        };
+        let cnt_w = 50.0;
+        draw_text(
+            &alert_cnt_str,
+            Rect::new(diag_rect.right() - cnt_w - 6.0, row2_y, cnt_w, 12.0),
+            ns_font(8.0, FONT_WEIGHT_MEDIUM, true),
+            if alerts > 0 { c.label } else { c.tertiary_label },
+            TextAlign::Right,
+        );
+
+        if let Some(ref anom) = s.diagnostics.latest_anomaly {
+            let sev_col = match anom.severity {
+                0 => c.blue,
+                1 => c.orange,
+                _ => c.red,
+            };
+            draw_circle_dot(diag_rect.x + 9.0, row2_y + 6.0, 2.3, sev_col);
+            let txt = format!("{} • {}", anom.label, anom.detail);
+            draw_text(
+                &txt,
+                Rect::new(diag_rect.x + 15.0, row2_y, diag_rect.w - cnt_w - 24.0, 12.0),
+                ns_font(8.0, FONT_WEIGHT_MEDIUM, true),
+                c.label,
+                TextAlign::Left,
+            );
+        } else {
+            draw_circle_dot(diag_rect.x + 9.0, row2_y + 6.0, 2.3, c.green);
+            draw_text(
+                "Radar Nominal • Z-score monitoring",
+                Rect::new(diag_rect.x + 15.0, row2_y, diag_rect.w - cnt_w - 24.0, 12.0),
+                ns_font(8.0, FONT_WEIGHT_REGULAR, false),
+                c.secondary_label,
+                TextAlign::Left,
+            );
+        }
     }
 }

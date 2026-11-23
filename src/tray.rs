@@ -1,18 +1,20 @@
 #![allow(unexpected_cfgs)]
 
 use crate::config::{AppConfig, DisplayStyle, TempUnit};
+use crate::diagnostics::{DiagnosticsEngine, DiagnosticsInput};
 use crate::forecast::{
     ForecastEngine, ForecastMetricReport, ForecastSampleInput, ForecastTimelineReport,
 };
 use crate::graphics::{
-    self, ActivitySnapshot, BatteryHealthSnapshot, CardKind, CoreSample, DashboardSnapshot,
-    FanSample, FloatingHud, ForecastMetricSummary, ForecastSnapshot, ForecastTimelineSeries,
-    MemorySnapshot, ProcessSample, RenderVisibility, SensorSample, TempScale, FONT_WEIGHT_REGULAR,
-    ns_font, ns_string_auto, with_autorelease_pool,
+    self, ActivitySnapshot, AnomalyBadgeSnapshot, BatteryHealthSnapshot, CardKind, CoreSample,
+    DashboardSnapshot, DiagnosticsSnapshot, FanSample, FloatingHud, ForecastMetricSummary,
+    ForecastSnapshot, ForecastTimelineSeries, MemorySnapshot, ProcessSample, RenderVisibility,
+    SensorSample, TempScale, FONT_WEIGHT_REGULAR, ns_font, ns_string_auto, with_autorelease_pool,
 };
 use crate::history::MetricsHistory;
 use crate::metrics::{FanInfo, SystemMetrics, TierInfo};
 use crate::processes::{format_mem_compact, ProcessSampler, TopProcesses};
+use crate::report;
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
 use std::ffi::c_void;
@@ -271,6 +273,7 @@ pub fn render_visibility_from_config(config: &AppConfig) -> RenderVisibility {
         show_activity: config.sections.show_activity,
         show_processes: config.sections.show_processes,
         show_forecast: config.forecast_enabled,
+        show_silicon_die: config.silicon_die_enabled,
     }
 }
 
@@ -501,6 +504,87 @@ pub fn sync_dashboard_forecast(
         soc_power_w: map_metric(report.soc_power_w),
         cpu_timeline: map_timeline(report.cpu_timeline),
         temp_timeline: map_timeline(report.temp_timeline),
+    };
+}
+
+/// Extracts telemetry + optional forecasted 5m CPU temperature & top processes
+/// for the live workload classifier and Z-score anomaly radar.
+pub fn diagnostics_input_from_metrics(
+    m: &SystemMetrics,
+    procs: &TopProcesses,
+    forecast_temp_5m_c: Option<f32>,
+) -> DiagnosticsInput {
+    let mut p_core_max = 0.0_f32;
+    let mut e_sum = 0.0_f32;
+    let mut e_cnt = 0usize;
+    for t in &m.tiers {
+        let is_e = t.label.starts_with('E') || t.label.starts_with('e');
+        for c in &t.cores {
+            if is_e || c.label.starts_with('E') || c.label.starts_with('e') {
+                e_sum += c.load_pct;
+                e_cnt += 1;
+            } else {
+                p_core_max = p_core_max.max(c.load_pct);
+            }
+        }
+    }
+    let e_core_avg = if e_cnt > 0 {
+        e_sum / e_cnt as f32
+    } else {
+        m.cpu_load_pct
+    };
+    if p_core_max == 0.0 {
+        p_core_max = m.cpu_load_pct;
+    }
+
+    DiagnosticsInput {
+        cpu_load_pct: m.cpu_load_pct,
+        p_core_max_pct: p_core_max,
+        e_core_avg_pct: e_core_avg,
+        gpu_load_pct: m.gpu_load_pct,
+        cpu_temp_c: m.cpu_temp,
+        cpu_temp_peak_c: m.cpu_temp_max,
+        forecast_temp_5m_c,
+        soc_power_w: m.soc_power_w,
+        gpu_power_w: m.gpu_power_w,
+        ane_power_w: m.ane_power_w,
+        ram_pressure_pct: m.memory_pressure_pct,
+        swap_used_mb: m.swap_used_mb(),
+        disk_total_bps: m.disk_read_rate() + m.disk_write_rate(),
+        net_total_bps: m.net_in_rate() + m.net_out_rate(),
+        top_cpu_process: procs.top_cpu.first().map(|p| p.name.clone()),
+        top_ram_process: procs.top_ram.first().map(|p| p.name.clone()),
+    }
+}
+
+/// Synchronizes heuristic workload, thermal headroom, efficiency score, and anomaly radar into `DashboardSnapshot`.
+/// When `enabled` is `false`, clears `dst.diagnostics` without computing `engine.report()`.
+pub fn sync_dashboard_diagnostics(
+    dst: &mut DashboardSnapshot,
+    engine: &DiagnosticsEngine,
+    enabled: bool,
+) {
+    if !enabled {
+        dst.diagnostics = DiagnosticsSnapshot::default();
+        return;
+    }
+    let r = engine.report();
+    let map_anom = |a: crate::diagnostics::AnomalyRecord| AnomalyBadgeSnapshot {
+        label: a.label,
+        detail: a.detail,
+        severity: a.severity.as_u8(),
+        age_secs: a.age_secs,
+    };
+    dst.diagnostics = DiagnosticsSnapshot {
+        enabled: true,
+        workload_label: r.workload.label().to_string(),
+        workload_level: r.workload.level(),
+        thermal_headroom_c: r.thermal_headroom_c,
+        throttle_risk: r.throttle_risk.as_u8(),
+        efficiency_score: r.efficiency_score,
+        active_anomalies: r.active_anomalies,
+        latest_anomaly: r.latest_anomaly.map(&map_anom),
+        anomalies: r.anomalies.into_iter().map(map_anom).collect(),
     };
 }
 
@@ -780,6 +864,8 @@ pub const TAG_PURGE_MEMORY: isize = 302;
 pub const TAG_LAUNCH_AT_LOGIN: isize = 303;
 pub const TAG_TOGGLE_HUD: isize = 304;
 pub const TAG_TOGGLE_FORECAST: isize = 305;
+pub const TAG_EXPORT_REPORT: isize = 306;
+pub const TAG_TOGGLE_SILICON_DIE: isize = 307;
 
 // Menu Bar Metric Toggles
 pub const TAG_MB_MINI_GRAPH: isize = 401;
@@ -835,6 +921,7 @@ pub fn apply_config_action(config: &mut AppConfig, tag: isize) -> bool {
         TAG_HIGH_CONTRAST => config.high_contrast_borders = !config.high_contrast_borders,
         TAG_TOGGLE_HUD => config.hud.enabled = !config.hud.enabled,
         TAG_TOGGLE_FORECAST => config.forecast_enabled = !config.forecast_enabled,
+        TAG_TOGGLE_SILICON_DIE => config.silicon_die_enabled = !config.silicon_die_enabled,
 
         TAG_TEMP_CELSIUS => config.temp_unit = TempUnit::Celsius,
         TAG_TEMP_FAHRENHEIT => config.temp_unit = TempUnit::Fahrenheit,
@@ -861,9 +948,12 @@ pub struct LazyRenderState {
     pub hud_redraw_count: AtomicU64,
     pub process_sample_count: AtomicU64,
     pub forecast_sample_count: AtomicU64,
+    pub diagnostics_sample_count: AtomicU64,
     pub history: MetricsHistory,
     pub forecast_engine: ForecastEngine,
     pub last_forecast_tick: Option<std::time::Instant>,
+    pub diagnostics_engine: DiagnosticsEngine,
+    pub last_diag_tick: Option<std::time::Instant>,
     pub latest_metrics: Option<SystemMetrics>,
     pub process_sampler: ProcessSampler,
     pub latest_processes: TopProcesses,
@@ -888,9 +978,12 @@ impl LazyRenderState {
             hud_redraw_count: AtomicU64::new(0),
             process_sample_count: AtomicU64::new(0),
             forecast_sample_count: AtomicU64::new(0),
+            diagnostics_sample_count: AtomicU64::new(0),
             history: MetricsHistory::new(),
             forecast_engine: ForecastEngine::new(),
             last_forecast_tick: None,
+            diagnostics_engine: DiagnosticsEngine::new(),
+            last_diag_tick: None,
             latest_metrics: None,
             process_sampler: ProcessSampler::new(),
             latest_processes: TopProcesses::default(),
@@ -924,6 +1017,11 @@ impl LazyRenderState {
     #[allow(dead_code)]
     pub fn forecast_samples(&self) -> u64 {
         self.forecast_sample_count.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub fn diagnostics_samples(&self) -> u64 {
+        self.diagnostics_sample_count.load(Ordering::SeqCst)
     }
 
     /// Records a new metrics tick and returns `true` if dropdown cards must redraw.
@@ -968,12 +1066,92 @@ impl LazyRenderState {
             self.processes_warming_up = !self.latest_processes.cpu_ready;
         }
 
+        if config.silicon_die_enabled {
+            let dt_secs = self
+                .last_diag_tick
+                .map(|t| t.elapsed().as_secs_f32().clamp(0.1, 30.0))
+                .unwrap_or(config.interval_secs.max(1) as f32);
+            self.last_diag_tick = Some(std::time::Instant::now());
+            let f_temp = if config.forecast_enabled {
+                self.forecast_engine
+                    .report()
+                    .cpu_temp_c
+                    .map(|t| t.predicted_5m)
+            } else {
+                None
+            };
+            if let Some(ref live_m) = self.latest_metrics {
+                let diag_in = diagnostics_input_from_metrics(live_m, &self.latest_processes, f_temp);
+                self.diagnostics_engine.push_sample(&diag_in, dt_secs);
+                self.diagnostics_sample_count.fetch_add(1, Ordering::SeqCst);
+            }
+        } else {
+            self.last_diag_tick = None;
+        }
+
         if menu_open || hud_open {
             self.sync_snapshot_now(config, menu_open, hud_open);
             (menu_open, hud_open)
         } else {
             (false, false)
         }
+    }
+
+    /// Handles toggling Silicon Die & Anomaly Radar ON or OFF.
+    pub fn on_silicon_die_toggled(&mut self, enabled: bool, config: &AppConfig) {
+        self.diagnostics_engine.reset();
+        self.last_diag_tick = None;
+        self.needs_redraw.store(true, Ordering::SeqCst);
+
+        if enabled {
+            if let Some(ref m) = self.latest_metrics {
+                let dt_secs = config.interval_secs.max(1) as f32;
+                let f_temp = if config.forecast_enabled {
+                    self.forecast_engine
+                        .report()
+                        .cpu_temp_c
+                        .map(|t| t.predicted_5m)
+                } else {
+                    None
+                };
+                let diag_in = diagnostics_input_from_metrics(m, &self.latest_processes, f_temp);
+                self.diagnostics_engine.push_sample(&diag_in, dt_secs);
+                self.last_diag_tick = Some(std::time::Instant::now());
+                self.diagnostics_sample_count.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.is_menu_open() {
+                self.sync_snapshot_now(config, true, self.is_hud_open());
+            }
+        } else {
+            let mut guard = match self.shared_snapshot.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.visibility.show_silicon_die = false;
+            guard.diagnostics = DiagnosticsSnapshot::default();
+        }
+    }
+
+    /// Builds a complete up-to-date `DashboardSnapshot` for on-demand HTML report export.
+    pub fn build_report_snapshot(&self, config: &AppConfig) -> DashboardSnapshot {
+        let mut snap = DashboardSnapshot::default();
+        if let Some(ref m) = self.latest_metrics {
+            sync_dashboard_snapshot(&mut snap, m, &self.history, config);
+        } else {
+            snap = match self.shared_snapshot.lock() {
+                Ok(g) => g.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            snap.app_version = env!("CARGO_PKG_VERSION").to_string();
+            snap.visibility = render_visibility_from_config(config);
+            snap.temp_scale = temp_scale_from_unit(config.temp_unit);
+            snap.high_contrast_borders = config.high_contrast_borders;
+            snap.theme_style = theme_style_from_config(config.theme_style);
+        }
+        sync_dashboard_processes(&mut snap, &self.latest_processes, self.processes_warming_up);
+        sync_dashboard_forecast(&mut snap, &self.forecast_engine, config.forecast_enabled);
+        sync_dashboard_diagnostics(&mut snap, &self.diagnostics_engine, config.silicon_die_enabled);
+        snap
     }
 
     /// Handles toggling 5-Minute Forecast mode ON or OFF.
@@ -1098,10 +1276,16 @@ impl LazyRenderState {
         sync_dashboard_processes(&mut guard, &self.latest_processes, self.processes_warming_up);
         if count_dropdown {
             sync_dashboard_forecast(&mut guard, &self.forecast_engine, config.forecast_enabled);
+            sync_dashboard_diagnostics(&mut guard, &self.diagnostics_engine, config.silicon_die_enabled);
             self.needs_redraw.store(false, Ordering::SeqCst);
             self.dropdown_redraw_count.fetch_add(1, Ordering::SeqCst);
-        } else if !config.forecast_enabled {
-            guard.forecast = ForecastSnapshot::default();
+        } else {
+            if !config.forecast_enabled {
+                guard.forecast = ForecastSnapshot::default();
+            }
+            if !config.silicon_die_enabled {
+                guard.diagnostics = DiagnosticsSnapshot::default();
+            }
         }
         if count_hud {
             self.hud_redraw_count.fetch_add(1, Ordering::SeqCst);
@@ -1129,8 +1313,10 @@ pub struct TrayUi {
     // Action items
     pub item_purge: Id,
     pub _item_copy_stats: Id,
+    pub item_export_report: Id,
     pub item_toggle_hud: Id,
     pub item_toggle_forecast: Id,
+    pub item_toggle_silicon_die: Id,
     pub item_launch_at_login: Id,
 
     // Display Style items
@@ -1267,6 +1453,12 @@ impl TrayUi {
                 "📋 Copy Telemetry to Clipboard",
                 TAG_COPY_STATS,
             );
+            let item_export_report = add_action_item(
+                menu,
+                handler,
+                "📊 Export HTML Diagnostic Report",
+                TAG_EXPORT_REPORT,
+            );
             let item_toggle_hud = add_action_item(
                 menu,
                 handler,
@@ -1278,6 +1470,12 @@ impl TrayUi {
                 handler,
                 "📈 5-Min Forecast Mode",
                 TAG_TOGGLE_FORECAST,
+            );
+            let item_toggle_silicon_die = add_action_item(
+                menu,
+                handler,
+                "🔬 Silicon Die & Radar",
+                TAG_TOGGLE_SILICON_DIE,
             );
 
             // Floating HUD overlay panel (non-activating translucent vibrancy)
@@ -1448,8 +1646,10 @@ impl TrayUi {
 
                 item_purge,
                 _item_copy_stats: item_copy_stats,
+                item_export_report,
                 item_toggle_hud,
                 item_toggle_forecast,
+                item_toggle_silicon_die,
                 item_launch_at_login,
 
                 item_style_compact,
@@ -1642,6 +1842,24 @@ impl TrayUi {
                 }
             }
         }
+        if tag == TAG_TOGGLE_SILICON_DIE {
+            self.render_state
+                .on_silicon_die_toggled(self.config.silicon_die_enabled, &self.config);
+            if self.render_state.is_menu_open() {
+                need_refresh_cards = true;
+            } else {
+                let idx = CardKind::SiliconDie.as_tag() as usize;
+                let item = self.card_items[idx];
+                if !item.is_null() {
+                    unsafe {
+                        let _: () = msg_send![
+                            item,
+                            setHidden: if self.config.silicon_die_enabled { NO } else { YES }
+                        ];
+                    }
+                }
+            }
+        }
 
         self.update_checkmarks();
         self.update_status_item();
@@ -1789,9 +2007,10 @@ impl TrayUi {
             );
             set_check(self.item_high_contrast, self.config.high_contrast_borders);
 
-            // HUD, Forecast & Launch at login checkmarks
+            // HUD, Forecast, Silicon Die & Launch at login checkmarks
             set_check(self.item_toggle_hud, self.config.hud.enabled);
             set_check(self.item_toggle_forecast, self.config.forecast_enabled);
+            set_check(self.item_toggle_silicon_die, self.config.silicon_die_enabled);
 
             // Temperature unit checkmarks
             set_check(self.item_temp_celsius, self.config.temp_unit == TempUnit::Celsius);
@@ -1809,6 +2028,40 @@ impl TrayUi {
 
             // Launch at login checkmark
             set_check(self.item_launch_at_login, crate::autostart::is_enabled());
+        }
+    }
+
+    pub fn trigger_export_report(&mut self) {
+        let snap = self.render_state.build_report_snapshot(&self.config);
+        let path = report::default_report_path();
+        match report::export_html_report(&snap, &path) {
+            Ok(saved) => {
+                report::open_in_browser(&saved);
+                let msg = if saved.to_string_lossy().contains("/Desktop/") {
+                    "✓ Saved Report to Desktop"
+                } else {
+                    "✓ Saved HTML Report"
+                };
+                with_autorelease_pool(|| unsafe {
+                    set_item_title(self.item_export_report, msg);
+                });
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    dispatch_to_main(|| {
+                        if let Some(tray_arc) = SHARED_TRAY.get() {
+                            if let Ok(tray) = tray_arc.lock() {
+                                unsafe {
+                                    set_item_title(
+                                        tray.item_export_report,
+                                        "📊 Export HTML Diagnostic Report",
+                                    );
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+            Err(e) => eprintln!("Failed to export HTML report: {e}"),
         }
     }
 
@@ -1955,6 +2208,7 @@ extern "C" fn on_menu_action(_this: &Object, _cmd: Sel, sender: Id) {
             if let Ok(mut tray) = tray_arc.lock() {
                 match tag {
                     TAG_COPY_STATS => tray.copy_stats_to_clipboard(),
+                    TAG_EXPORT_REPORT => tray.trigger_export_report(),
                     TAG_PURGE_MEMORY => tray.trigger_purge(),
                     TAG_LAUNCH_AT_LOGIN => tray.toggle_launch_at_login(),
                     other => tray.handle_config_tag(other),
@@ -2346,6 +2600,8 @@ mod tests {
             TAG_LAUNCH_AT_LOGIN,
             TAG_TOGGLE_HUD,
             TAG_TOGGLE_FORECAST,
+            TAG_EXPORT_REPORT,
+            TAG_TOGGLE_SILICON_DIE,
             TAG_MB_MINI_GRAPH,
             TAG_MB_TEMP,
             TAG_MB_CPU_LOAD,
@@ -2441,6 +2697,13 @@ mod tests {
         assert!(apply_config_action(&mut cfg, TAG_TOGGLE_FORECAST));
         assert!(cfg.forecast_enabled);
 
+        // Silicon Die & Radar toggle (defaults to true)
+        assert!(cfg.silicon_die_enabled);
+        assert!(apply_config_action(&mut cfg, TAG_TOGGLE_SILICON_DIE));
+        assert!(!cfg.silicon_die_enabled);
+        assert!(apply_config_action(&mut cfg, TAG_TOGGLE_SILICON_DIE));
+        assert!(cfg.silicon_die_enabled);
+
         // Unknown tag ignored
         assert!(!apply_config_action(&mut cfg, 9999));
     }
@@ -2473,15 +2736,18 @@ mod tests {
         assert!(!snap.visibility.show_per_core);
         assert!(snap.visibility.show_charts);
         assert!(snap.visibility.show_forecast);
+        assert!(snap.visibility.show_silicon_die);
         assert!(snap.high_contrast_borders);
         assert_eq!(snap.theme_style, graphics::ThemeStyle::Default);
         cfg.high_contrast_borders = false;
         cfg.theme_style = crate::config::ThemeStyle::Grayscale;
         cfg.forecast_enabled = false;
+        cfg.silicon_die_enabled = false;
         let snap_std = build_dashboard_snapshot(&m, &hist, &cfg);
         assert!(!snap_std.high_contrast_borders);
         assert_eq!(snap_std.theme_style, graphics::ThemeStyle::Grayscale);
         assert!(!snap_std.visibility.show_forecast);
+        assert!(!snap_std.visibility.show_silicon_die);
         assert_eq!(snap.history.cpu_load.len(), 2);
         assert_eq!(snap.history.cpu_temp_c.len(), 2);
         assert_eq!(snap.memory.pressure_pct, Some(24));
@@ -2710,5 +2976,58 @@ mod tests {
             assert!(!snap.visibility.show_forecast);
             assert!(!snap.forecast.enabled);
         }
+    }
+
+    #[test]
+    fn test_diagnostics_engine_lazy_and_disabled_zero_work() {
+        let mut cfg = AppConfig::default();
+        cfg.silicon_die_enabled = false;
+        let mut state = LazyRenderState::new(&cfg);
+
+        // 1. Disabled -> ZERO diagnostics samples and disabled snapshot
+        for _ in 0..15 {
+            assert!(!state.on_metrics_tick(sample_rich_metrics(), &cfg));
+        }
+        assert_eq!(state.diagnostics_samples(), 0);
+        assert!(state.last_diag_tick.is_none());
+
+        assert!(state.on_menu_will_open(&cfg));
+        {
+            let snap = state.shared_snapshot.lock().unwrap();
+            assert!(!snap.visibility.show_silicon_die);
+            assert!(!snap.diagnostics.enabled);
+        }
+        state.on_menu_did_close();
+
+        // 2. Toggle ON -> seeds sample & syncs lazily when menu opens
+        cfg.silicon_die_enabled = true;
+        state.on_silicon_die_toggled(true, &cfg);
+        assert_eq!(state.diagnostics_samples(), 1);
+        assert!(!state.shared_snapshot.lock().unwrap().diagnostics.enabled);
+
+        assert!(!state.on_metrics_tick(sample_rich_metrics(), &cfg));
+        assert_eq!(state.diagnostics_samples(), 2);
+
+        assert!(state.on_menu_will_open(&cfg));
+        {
+            let snap = state.shared_snapshot.lock().unwrap();
+            assert!(snap.visibility.show_silicon_die);
+            assert!(snap.diagnostics.enabled);
+            assert!(!snap.diagnostics.workload_label.is_empty());
+            assert!(snap.diagnostics.thermal_headroom_c.is_some());
+        }
+        state.on_menu_did_close();
+
+        // 3. Toggle OFF -> resets cleanly and stops sampling
+        cfg.silicon_die_enabled = false;
+        state.on_silicon_die_toggled(false, &cfg);
+        let frozen = state.diagnostics_samples();
+        assert!(!state.shared_snapshot.lock().unwrap().diagnostics.enabled);
+        assert!(!state.shared_snapshot.lock().unwrap().visibility.show_silicon_die);
+
+        for _ in 0..5 {
+            assert!(!state.on_metrics_tick(sample_rich_metrics(), &cfg));
+        }
+        assert_eq!(state.diagnostics_samples(), frozen);
     }
 }

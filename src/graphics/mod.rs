@@ -34,9 +34,10 @@ pub use menubar::{
 };
 pub use model::{
     format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
-    ActivitySnapshot, BatteryHealthSnapshot, CardKind, CoreSample, DashboardSnapshot, FanSample,
-    ForecastMetricSummary, ForecastSnapshot, ForecastTimelineSeries, HistorySeries, MemorySnapshot,
-    ProcessSample, RenderVisibility, SensorSample, TempScale, ThemeStyle,
+    ActivitySnapshot, AnomalyBadgeSnapshot, BatteryHealthSnapshot, CardKind, CoreSample,
+    DashboardSnapshot, DiagnosticsSnapshot, FanSample, ForecastMetricSummary, ForecastSnapshot,
+    ForecastTimelineSeries, HistorySeries, MemorySnapshot, ProcessSample, RenderVisibility,
+    SensorSample, TempScale, ThemeStyle,
 };
 pub use objc_helpers::{
     ns_font, ns_string_auto, with_autorelease_pool, Id, LineStyle, NSPoint, NSRect, NSSize,
@@ -553,11 +554,13 @@ mod tests {
 
     #[test]
     fn test_forecast_card_visibility_and_dynamic_height() {
-        assert_eq!(CardKind::COUNT, 7);
+        assert_eq!(CardKind::COUNT, 8);
         assert_eq!(CardKind::ALL.len(), CardKind::COUNT);
         assert_eq!(CardKind::Forecast.as_tag(), 6);
+        assert_eq!(CardKind::SiliconDie.as_tag(), 7);
         assert_eq!(CardKind::from_tag(6), Some(CardKind::Forecast));
-        assert_eq!(CardKind::from_tag(7), None);
+        assert_eq!(CardKind::from_tag(7), Some(CardKind::SiliconDie));
+        assert_eq!(CardKind::from_tag(8), None);
 
         // Default visibility keeps Forecast card disabled so default previews stay unchanged
         let default_snap = DashboardSnapshot::sample_apple_m4();
@@ -670,6 +673,39 @@ mod tests {
             let bytes = std::fs::read(p).expect("read forecast PNG");
             assert!(bytes.starts_with(&png_magic));
             assert!(bytes.len() > 10_000, "forecast PNG unexpectedly small: {}", bytes.len());
+        }
+    }
+
+    #[test]
+    fn test_silicon_die_card_visibility_height_and_previews() {
+        let mut snap = DashboardSnapshot::sample_apple_m4();
+        assert!(!snap.visibility.show_silicon_die);
+        assert_eq!(card_height(CardKind::SiliconDie, &snap), 0.0);
+
+        snap = DashboardSnapshot::sample_apple_m4_experimental();
+        assert!(snap.visibility.show_silicon_die);
+        assert!(CardKind::SiliconDie.is_visible(snap.visibility));
+        let h = card_height(CardKind::SiliconDie, &snap);
+        assert!(h > 150.0, "expected silicon die height > 150, got {h}");
+
+        let out_dir = std::env::var("MACMON_PREVIEW_OUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("macmon_v2_graphics_previews"));
+        let dark = out_dir.join("experimental_die_dark.png");
+        let light = out_dir.join("experimental_die_light.png");
+        let mut snap_gray = snap.clone();
+        snap_gray.theme_style = ThemeStyle::Grayscale;
+        let gray = out_dir.join("experimental_die_gray.png");
+
+        render_dashboard_preview_png(&snap, true, &dark).expect("Die Dark preview");
+        render_dashboard_preview_png(&snap, false, &light).expect("Die Light preview");
+        render_dashboard_preview_png(&snap_gray, true, &gray).expect("Die Grayscale preview");
+
+        let png_magic = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        for p in [&dark, &light, &gray] {
+            let bytes = std::fs::read(p).expect("read die preview PNG");
+            assert!(bytes.starts_with(&png_magic));
+            assert!(bytes.len() > 10_000);
         }
     }
 }
