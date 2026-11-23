@@ -4,6 +4,11 @@ set -e
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
+# Prefer rustup toolchain in ~/.cargo/bin when available (supports cross-targets like x86_64-apple-darwin)
+if [ -x "${HOME}/.cargo/bin/cargo" ]; then
+    export PATH="${HOME}/.cargo/bin:${PATH}"
+fi
+
 # Auto-detect DEVELOPER_DIR if not already set
 if [ -z "${DEVELOPER_DIR:-}" ]; then
     if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
@@ -23,20 +28,30 @@ APP_VERSION="${APP_VERSION:-2.0.0}"
 BUNDLE_VERSION="${APP_VERSION%%.*}"
 BUNDLE_VERSION="${BUNDLE_VERSION:-2}"
 
-echo "==> Building MacMon v${APP_VERSION} in release mode..."
-cargo build --release
+TARGET_TRIPLE="${1:-}"
+APP_DIR_ARG="${2:-$DIR/MacMon.app}"
 
-APP_NAME="MacMon.app"
-APP_DIR="$DIR/$APP_NAME"
+if [ -n "$TARGET_TRIPLE" ]; then
+    echo "==> Building MacMon v${APP_VERSION} (${TARGET_TRIPLE}) in release mode..."
+    cargo build --release --target "$TARGET_TRIPLE"
+    BIN_PATH="$DIR/target/${TARGET_TRIPLE}/release/macmon"
+else
+    echo "==> Building MacMon v${APP_VERSION} in release mode..."
+    cargo build --release
+    BIN_PATH="$DIR/target/release/macmon"
+fi
+
+APP_DIR="$APP_DIR_ARG"
+APP_NAME="$(basename "$APP_DIR")"
 CONTENTS="$APP_DIR/Contents"
 MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
 
-echo "==> Packaging into $APP_NAME..."
+echo "==> Packaging into $APP_NAME ($APP_DIR)..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS" "$RESOURCES"
 
-cp target/release/macmon "$MACOS/macmon"
+cp "$BIN_PATH" "$MACOS/macmon"
 chmod +x "$MACOS/macmon"
 
 if [ -f "$DIR/resources/AppIcon.icns" ]; then

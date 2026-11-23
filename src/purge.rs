@@ -59,10 +59,26 @@ pub fn get_vm_stats() -> Option<VmStatistics64> {
     }
 }
 
+fn page_size() -> u64 {
+    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if ps > 0 {
+        ps as u64
+    } else {
+        #[cfg(target_arch = "x86_64")]
+        {
+            4096
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            16384
+        }
+    }
+}
+
 pub fn get_free_bytes() -> u64 {
-    const PAGE_SIZE: u64 = 16384;
+    let ps = page_size();
     if let Some(s) = get_vm_stats() {
-        (s.free_count as u64 + s.speculative_count as u64) * PAGE_SIZE
+        (s.free_count as u64 + s.speculative_count as u64) * ps
     } else {
         0
     }
@@ -71,7 +87,8 @@ pub fn get_free_bytes() -> u64 {
 /// Purges inactive memory and disk cache.
 /// Returns the amount of freed memory in bytes.
 pub fn purge_memory() -> u64 {
-    const PAGE_SIZE: usize = 16384;
+    let ps = page_size();
+    let page_step = ps as usize;
 
     let before_free = get_free_bytes();
 
@@ -81,8 +98,8 @@ pub fn purge_memory() -> u64 {
     // 2. User-space cache eviction via direct kernel mmap:
     let (inactive_bytes, purgeable_bytes) = if let Some(s) = get_vm_stats() {
         (
-            s.inactive_count as u64 * PAGE_SIZE as u64,
-            s.purgeable_count as u64 * PAGE_SIZE as u64,
+            s.inactive_count as u64 * ps,
+            s.purgeable_count as u64 * ps,
         )
     } else {
         (1024 * 1024 * 1024, 512 * 1024 * 1024)
@@ -105,8 +122,8 @@ pub fn purge_memory() -> u64 {
 
         if ptr != libc::MAP_FAILED {
             let slice = std::slice::from_raw_parts_mut(ptr as *mut u8, target_bytes);
-            // Touch every 16KB page so physical pages are allocated by kernel VM
-            for i in (0..target_bytes).step_by(PAGE_SIZE) {
+            // Touch every VM page so physical pages are allocated by kernel VM
+            for i in (0..target_bytes).step_by(page_step) {
                 slice[i] = 1;
             }
 
@@ -120,4 +137,15 @@ pub fn purge_memory() -> u64 {
 
     let after_free = get_free_bytes();
     after_free.saturating_sub(before_free)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_page_size() {
+        let ps = page_size();
+        assert!(ps >= 4096 && ps.is_power_of_two(), "unexpected page size: {ps}");
+    }
 }
