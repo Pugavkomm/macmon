@@ -4,27 +4,29 @@
 #![allow(unexpected_cfgs)]
 
 use super::layout::{
-    card_height, compute_core_bar_layout, compute_memory_segments, compute_power_range,
-    compute_rate_range, compute_temp_range, normalize_series, pressure_level, thermal_fill_ratio,
-    thermal_level, ChartRange, Point, PressureLevel, Rect, ThermalLevel, ACTIVITY_BAT_HEALTH_H,
-    ACTIVITY_HW_ROW_H, ACTIVITY_IO_GAP, ACTIVITY_IO_ROW_H, ACTIVITY_POWER_SPARK_H,
-    ACTIVITY_RAILS_H, CARD_OUTER_X, CARD_OUTER_Y, CARD_PAD_X, CARD_PAD_Y, CARD_WIDTH, CONTENT_X,
-    CPU_CHART_BOX_H, CPU_FALLBACK_BAR_H, CPU_PER_CORE_HEADER_H, LEGEND_ROW_H,
-    MAX_DISPLAYED_PROCESSES, MAX_DISPLAYED_SENSORS, MEM_BAR_H, MEM_CHART_BOX_H, MEM_LEGEND_H,
-    MEM_SWAP_ROW_H, PROCESS_ROW_GAP, PROCESS_ROW_H, PROCESS_SUBHEADER_H, SECTION_HEADER_H,
-    SENSOR_FALLBACK_H, SENSOR_ROW_GAP, SENSOR_ROW_H, THERMAL_CHART_BOX_H,
+    card_height, compute_core_bar_layout, compute_forecast_temp_range, compute_memory_segments,
+    compute_power_range, compute_rate_range, compute_temp_range, has_forecast_temp_chart,
+    normalize_series, pressure_level, thermal_fill_ratio, thermal_level, ChartRange, Point,
+    PressureLevel, Rect, ThermalLevel, ACTIVITY_BAT_HEALTH_H, ACTIVITY_HW_ROW_H, ACTIVITY_IO_GAP,
+    ACTIVITY_IO_ROW_H, ACTIVITY_POWER_SPARK_H, ACTIVITY_RAILS_H, CARD_OUTER_X, CARD_OUTER_Y,
+    CARD_PAD_X, CARD_PAD_Y, CARD_WIDTH, CONTENT_X, CPU_CHART_BOX_H, CPU_FALLBACK_BAR_H,
+    CPU_PER_CORE_HEADER_H, FORECAST_CHART_BOX_H, FORECAST_FOOTER_H, FORECAST_TILES_H,
+    FORECAST_XAXIS_H, LEGEND_ROW_H, MAX_DISPLAYED_PROCESSES, MAX_DISPLAYED_SENSORS, MEM_BAR_H,
+    MEM_CHART_BOX_H, MEM_LEGEND_H, MEM_SWAP_ROW_H, PROCESS_ROW_GAP, PROCESS_ROW_H,
+    PROCESS_SUBHEADER_H, SECTION_HEADER_H, SENSOR_FALLBACK_H, SENSOR_ROW_GAP, SENSOR_ROW_H,
+    THERMAL_CHART_BOX_H,
 };
 use super::model::{
     format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
-    CardKind, DashboardSnapshot, ThemeStyle,
+    CardKind, DashboardSnapshot, ForecastTimelineSeries, ThemeStyle,
 };
 use super::objc_helpers::{
     clip_rounded_rect, draw_area_series, draw_area_series_styled, draw_circle_dot, draw_line,
     draw_line_series, draw_line_series_styled, draw_line_swatch, draw_pill_badge_right, draw_text,
     fill_and_stroke_rounded_rect, fill_rounded_rect, measure_text_width, ns_font,
     restore_graphics_state, save_graphics_state, set_view_needs_display, with_autorelease_pool, Id,
-    LineStyle, NSRect, NSSize, TextAlign, ThemeColors, FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM,
-    FONT_WEIGHT_REGULAR, FONT_WEIGHT_SEMIBOLD,
+    LineStyle, NSPoint, NSRect, NSSize, TextAlign, ThemeColors, FONT_WEIGHT_BOLD,
+    FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR, FONT_WEIGHT_SEMIBOLD,
 };
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Object, Sel, BOOL, YES};
@@ -243,6 +245,7 @@ pub(crate) unsafe fn draw_card(
             CardKind::Memory => draw_memory_card(s, wl, view_h, c),
             CardKind::Activity => draw_activity_card(s, wl, view_h, c),
             CardKind::Processes => draw_processes_card(s, wl, view_h, c),
+            CardKind::Forecast => draw_forecast_card(s, wl, view_h, c),
         }
     }
 }
@@ -1934,5 +1937,629 @@ unsafe fn draw_processes_card(
                 );
             }
         }
+    }
+}
+
+// ============================================================================
+// Card 7 — 5-Minute Forecast & Actual-vs-Predicted Comparison
+// ============================================================================
+
+fn forecast_val_to_y(v: f32, plot: Rect, range: ChartRange) -> f64 {
+    let span = (range.max - range.min).max(1e-6);
+    let safe = if v.is_finite() { v } else { range.min };
+    let norm = ((safe - range.min) / span).clamp(0.0, 1.0) as f64;
+    plot.y + (1.0 - norm) * plot.h
+}
+
+fn forecast_trend(delta: f32, threshold: f32, c: &ThemeColors) -> (&'static str, Id) {
+    if !delta.is_finite() || delta.abs() < threshold {
+        ("→", c.tertiary_label)
+    } else if delta > 0.0 {
+        ("↑", c.orange)
+    } else {
+        ("↓", c.green)
+    }
+}
+
+/// Fills a closed band polygon bounded by `upper` (left-to-right) and `lower` (right-to-left).
+unsafe fn fill_band_polygon(upper: &[Point], lower: &[Point], fill_color: Id) {
+    let n = upper.len().min(lower.len());
+    if n < 2 {
+        return;
+    }
+    unsafe {
+        let bp_cls = Class::get("NSBezierPath").expect("NSBezierPath");
+        let path: Id = msg_send![bp_cls, bezierPath];
+        let _: () = msg_send![path, moveToPoint: NSPoint { x: upper[0].x, y: upper[0].y }];
+        for p in &upper[1..n] {
+            let _: () = msg_send![path, lineToPoint: NSPoint { x: p.x, y: p.y }];
+        }
+        for p in lower[..n].iter().rev() {
+            let _: () = msg_send![path, lineToPoint: NSPoint { x: p.x, y: p.y }];
+        }
+        let _: () = msg_send![path, closePath];
+        let _: () = msg_send![fill_color, setFill];
+        let _: () = msg_send![path, fill];
+    }
+}
+
+unsafe fn draw_forecast_card(
+    s: &DashboardSnapshot,
+    wl: CardWidthLayout,
+    view_h: f64,
+    c: &ThemeColors,
+) {
+    unsafe {
+        draw_card_surface(wl, view_h, c);
+
+        let mut y = CARD_OUTER_Y + CARD_PAD_Y;
+        let f = &s.forecast;
+        let scale = s.temp_scale;
+
+        // 1. Header Row (`5-MIN FORECAST` + Status/MAE Pill + `+5m` Horizon Pill)
+        let header_font = ns_font(9.5, FONT_WEIGHT_BOLD, false);
+        let pill_font = ns_font(8.5, FONT_WEIGHT_SEMIBOLD, true);
+
+        draw_text(
+            "5-MIN FORECAST",
+            Rect::new(CONTENT_X, y + 0.5, 112.0, SECTION_HEADER_H),
+            header_font,
+            c.secondary_label,
+            TextAlign::Left,
+        );
+
+        let pill_h = 16.0;
+        let pill_y = y - 1.0;
+
+        // Rightmost pill: `+5m` Horizon badge
+        let horizon_w = draw_pill_badge_right(
+            "+5m",
+            wl.content_right,
+            pill_y,
+            pill_h,
+            pill_font,
+            ThemeColors::with_alpha(c.blue, 0.14),
+            c.accent_border(c.blue),
+            c.pill_border_w,
+            c.blue,
+            None,
+        );
+
+        // Status / Accuracy pill left of `+5m`
+        let (status_txt, status_accent) = if f.matured_pairs > 0 {
+            match f.cpu_load.mae {
+                Some(mae) if mae.is_finite() => {
+                    let accent = if mae <= 5.0 {
+                        c.green
+                    } else if mae <= 10.0 {
+                        c.orange
+                    } else {
+                        c.red
+                    };
+                    (format!("MAE {:.1}%", mae), accent)
+                }
+                _ => ("Active".to_string(), c.green),
+            }
+        } else {
+            let mins = (f.elapsed_secs / 60).min(5);
+            if mins == 0 {
+                ("Warming <1m/5m".to_string(), c.amber)
+            } else {
+                (format!("Warming {}m/5m", mins), c.teal)
+            }
+        };
+
+        let _ = draw_pill_badge_right(
+            &status_txt,
+            wl.content_right - horizon_w - 4.5,
+            pill_y,
+            pill_h,
+            pill_font,
+            ThemeColors::with_alpha(status_accent, 0.16),
+            c.accent_border(status_accent),
+            c.pill_border_w,
+            c.label,
+            Some(status_accent),
+        );
+        y += SECTION_HEADER_H + 6.0;
+
+        // 2. Four Forecast Summary Tiles (`CPU`, `TEMP`, `RAM`, `SOC`)
+        let (cpu_arr, cpu_arr_col) = forecast_trend(f.cpu_load.delta_5m, 1.5, c);
+        let cpu_val = format!(
+            "{:.0}→{:.0}%",
+            f.cpu_load.current.clamp(0.0, 100.0).round(),
+            f.cpu_load.predicted_5m.clamp(0.0, 100.0).round()
+        );
+        let cpu_sub = match f.cpu_load.mae {
+            Some(m) if m.is_finite() => format!("±{:.1}%", m),
+            _ => "calibr.".to_string(),
+        };
+
+        let (temp_arr, temp_arr_col, temp_val, temp_sub) = match &f.cpu_temp_c {
+            Some(t) => {
+                let (arr, col) = forecast_trend(t.delta_5m, 0.8, c);
+                let val = format!(
+                    "{:.0}→{:.0}°",
+                    scale.convert(t.current).round(),
+                    scale.convert(t.predicted_5m).round()
+                );
+                let sub = match t.mae {
+                    Some(m) if m.is_finite() => format!("±{:.1}°", scale.convert_delta(m)),
+                    _ => "calibr.".to_string(),
+                };
+                (arr, col, val, sub)
+            }
+            None => ("→", c.tertiary_label, "--".to_string(), "n/a".to_string()),
+        };
+
+        let (ram_arr, ram_arr_col) = forecast_trend(f.ram_pct.delta_5m, 0.8, c);
+        let ram_val = format!(
+            "{:.0}→{:.0}%",
+            f.ram_pct.current.clamp(0.0, 100.0).round(),
+            f.ram_pct.predicted_5m.clamp(0.0, 100.0).round()
+        );
+        let ram_sub = match f.ram_pct.mae {
+            Some(m) if m.is_finite() => format!("±{:.1}%", m),
+            _ => "calibr.".to_string(),
+        };
+
+        let (soc_arr, soc_arr_col) = forecast_trend(f.soc_power_w.delta_5m, 0.4, c);
+        let soc_val = format!(
+            "{:.1}→{:.1}W",
+            f.soc_power_w.current.max(0.0),
+            f.soc_power_w.predicted_5m.max(0.0)
+        );
+        let soc_sub = match f.soc_power_w.mae {
+            Some(m) if m.is_finite() => format!("±{:.1}W", m),
+            _ => "calibr.".to_string(),
+        };
+
+        let tiles = [
+            ("CPU", cpu_arr, cpu_arr_col, cpu_val, cpu_sub, c.blue),
+            ("TEMP", temp_arr, temp_arr_col, temp_val, temp_sub, c.orange),
+            ("RAM", ram_arr, ram_arr_col, ram_val, ram_sub, c.purple),
+            ("SOC", soc_arr, soc_arr_col, soc_val, soc_sub, c.teal),
+        ];
+
+        let gap = 4.0;
+        let tile_w = (wl.content_w - gap * (tiles.len() - 1) as f64) / tiles.len() as f64;
+        let tile_lbl_font = ns_font(7.5, FONT_WEIGHT_BOLD, false);
+        let tile_arr_font = ns_font(8.5, FONT_WEIGHT_BOLD, false);
+        let tile_val_font = ns_font(8.5, FONT_WEIGHT_SEMIBOLD, true);
+        let tile_sub_font = ns_font(7.5, FONT_WEIGHT_REGULAR, true);
+
+        for (i, (lbl, arr, arr_col, val, sub, accent)) in tiles.iter().enumerate() {
+            let tx = CONTENT_X + i as f64 * (tile_w + gap);
+            let tile_rect = Rect::new(tx, y, tile_w, FORECAST_TILES_H);
+            fill_and_stroke_rounded_rect(
+                tile_rect,
+                5.0,
+                c.pill_bg,
+                c.accent_border(*accent),
+                c.pill_border_w,
+            );
+            draw_text(
+                lbl,
+                Rect::new(tx + 5.0, y + 3.0, (tile_w - 19.0).max(20.0), 10.0),
+                tile_lbl_font,
+                c.tertiary_label,
+                TextAlign::Left,
+            );
+            draw_text(
+                arr,
+                Rect::new(tx + tile_w - 15.0, y + 2.0, 11.0, 11.0),
+                tile_arr_font,
+                *arr_col,
+                TextAlign::Right,
+            );
+            draw_text(
+                val,
+                Rect::new(tx + 2.0, y + 13.5, tile_w - 4.0, 12.0),
+                tile_val_font,
+                c.label,
+                TextAlign::Center,
+            );
+            draw_text(
+                sub,
+                Rect::new(tx + 2.0, y + 25.5, tile_w - 4.0, 10.0),
+                tile_sub_font,
+                c.tertiary_label,
+                TextAlign::Center,
+            );
+        }
+        y += FORECAST_TILES_H;
+
+        // 3. Dual-Zone Forecast vs Actual Comparison Charts
+        if s.visibility.show_charts {
+            // Chart 1: CPU Load Forecast vs Actual (`0%..100%`)
+            y += 7.0;
+            draw_forecast_comparison_chart(
+                y,
+                wl,
+                "CPU Load",
+                &f.cpu_timeline,
+                ChartRange::PERCENT,
+                "100%",
+                "50%",
+                "0%",
+                c.blue,
+                c.teal,
+                c.indigo,
+                c,
+            );
+            y += LEGEND_ROW_H + 2.0 + FORECAST_CHART_BOX_H + FORECAST_XAXIS_H;
+
+            // Chart 2: CPU Temp Forecast vs Actual (auto-scaled, formatted with `s.temp_scale`)
+            if has_forecast_temp_chart(s) {
+                y += 6.0;
+                let temp_range = compute_forecast_temp_range(&f.temp_timeline);
+                let top_lbl = scale.format_temp_short(temp_range.max);
+                let mid_lbl = scale.format_temp_short(temp_range.mid());
+                let bot_lbl = scale.format_temp_short(temp_range.min);
+                draw_forecast_comparison_chart(
+                    y,
+                    wl,
+                    "CPU Temp",
+                    &f.temp_timeline,
+                    temp_range,
+                    &top_lbl,
+                    &mid_lbl,
+                    &bot_lbl,
+                    c.orange,
+                    c.purple,
+                    c.amber,
+                    c,
+                );
+                y += LEGEND_ROW_H + 2.0 + FORECAST_CHART_BOX_H + FORECAST_XAXIS_H;
+            }
+        }
+
+        // 4. Compact Accuracy / Horizon Footer Strip
+        y += 6.0;
+        draw_line(
+            Point {
+                x: CONTENT_X,
+                y: y - 3.0,
+            },
+            Point {
+                x: wl.content_right,
+                y: y - 3.0,
+            },
+            c.divider_w,
+            c.grid_line,
+            false,
+        );
+
+        let maturity = if f.comparison_lag_secs >= 300 {
+            "vs 5m-ago forecast".to_string()
+        } else if f.comparison_lag_secs >= 60 {
+            format!("vs {}m-ago (warming)", f.comparison_lag_secs / 60)
+        } else if f.comparison_lag_secs > 0 {
+            format!("vs {}s-ago (warming)", f.comparison_lag_secs)
+        } else {
+            "Warming up (<1m)".to_string()
+        };
+        let algo = if f.algorithm_name.trim().is_empty() {
+            "Holt Damped"
+        } else {
+            f.algorithm_name.as_str()
+        };
+
+        let left_font = ns_font(8.0, FONT_WEIGHT_MEDIUM, true);
+        let right_font = ns_font(8.0, FONT_WEIGHT_MEDIUM, false);
+        draw_text(
+            &maturity,
+            Rect::new(CONTENT_X, y + 1.0, wl.content_w * 0.48, FORECAST_FOOTER_H - 1.0),
+            left_font,
+            c.tertiary_label,
+            TextAlign::Left,
+        );
+        draw_text(
+            algo,
+            Rect::new(
+                CONTENT_X + wl.content_w * 0.48,
+                y + 1.0,
+                wl.content_w * 0.52,
+                FORECAST_FOOTER_H - 1.0,
+            ),
+            right_font,
+            c.secondary_label,
+            TextAlign::Right,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_forecast_comparison_chart(
+    y: f64,
+    wl: CardWidthLayout,
+    title: &str,
+    series: &ForecastTimelineSeries,
+    range: ChartRange,
+    top_lbl: &str,
+    mid_lbl: &str,
+    bot_lbl: &str,
+    actual_color: Id,
+    past_pred_color: Id,
+    future_color: Id,
+    c: &ThemeColors,
+) {
+    unsafe {
+        // 1. Legend Row (always line-style swatches so Solid / Dashed / DashDot stay obvious in all themes)
+        let leg_font = ns_font(8.0, FONT_WEIGHT_MEDIUM, true);
+        draw_text(
+            title,
+            Rect::new(CONTENT_X, y, 76.0, LEGEND_ROW_H),
+            leg_font,
+            c.tertiary_label,
+            TextAlign::Left,
+        );
+
+        let mut rx = wl.content_right;
+        let w_fut = draw_legend_line_item_right(
+            rx,
+            y,
+            "+5m Fcst",
+            future_color,
+            LineStyle::DashDot,
+            c.secondary_label,
+            leg_font,
+            true,
+        );
+        rx -= w_fut + 6.0;
+
+        let w_pred = draw_legend_line_item_right(
+            rx,
+            y,
+            "Pred (Past)",
+            past_pred_color,
+            LineStyle::Dashed,
+            c.secondary_label,
+            leg_font,
+            true,
+        );
+        rx -= w_pred + 6.0;
+
+        let _ = draw_legend_line_item_right(
+            rx,
+            y,
+            "Actual",
+            actual_color,
+            LineStyle::Solid,
+            c.secondary_label,
+            leg_font,
+            true,
+        );
+
+        // 2. Dual-Zone Chart Frame (`Past -5m..NOW | Future NOW..+5m`)
+        let box_y = y + LEGEND_ROW_H + 2.0;
+        let chart_box = Rect::new(CONTENT_X, box_y, wl.content_w, FORECAST_CHART_BOX_H);
+        fill_and_stroke_rounded_rect(
+            chart_box,
+            5.5,
+            c.chart_bg,
+            c.sub_border,
+            c.sub_border_w,
+        );
+
+        let axis_font = ns_font(7.5, FONT_WEIGHT_REGULAR, true);
+        let axis_w = 27.0;
+        let plot_x = chart_box.x + axis_w + 4.0;
+        let plot_w = (chart_box.w - axis_w - 9.0).max(20.0);
+        let plot_y = chart_box.y + 11.0;
+        let plot_h = (chart_box.h - 17.0).max(16.0);
+        let plot = Rect::new(plot_x, plot_y, plot_w, plot_h);
+        let now_x = plot.x + plot.w * 0.5;
+
+        // Subtle shading on right half (`NOW .. +5m`) to distinguish future projection zone
+        fill_rounded_rect(
+            Rect::new(now_x, plot.y, plot.right() - now_x, plot.h),
+            0.0,
+            ThemeColors::with_alpha(c.label, 0.03),
+        );
+
+        // Horizontal Y-axis grid lines & labels
+        let ys = [plot.y, plot.y + plot.h * 0.5, plot.bottom()];
+        let labels = [top_lbl, mid_lbl, bot_lbl];
+        for (i, (&gy, lbl)) in ys.iter().zip(labels.iter()).enumerate() {
+            let dashed = i == 1;
+            draw_line(
+                Point { x: plot.x, y: gy },
+                Point {
+                    x: plot.right(),
+                    y: gy,
+                },
+                c.divider_w,
+                c.grid_line,
+                dashed,
+            );
+            draw_text(
+                lbl,
+                Rect::new(chart_box.x + 2.0, gy - 5.0, axis_w, 10.0),
+                axis_font,
+                c.tertiary_label,
+                TextAlign::Right,
+            );
+        }
+
+        // Vertical `NOW` divider line + subtle top-center `"NOW"` tag
+        draw_line(
+            Point { x: now_x, y: plot.y },
+            Point {
+                x: now_x,
+                y: plot.bottom(),
+            },
+            c.divider_w,
+            c.sub_border,
+            true,
+        );
+        let now_tag_font = ns_font(6.5, FONT_WEIGHT_BOLD, false);
+        draw_text(
+            "NOW",
+            Rect::new(now_x - 16.0, chart_box.y + 1.5, 32.0, 9.0),
+            now_tag_font,
+            c.tertiary_label,
+            TextAlign::Center,
+        );
+
+        // 3. Plot Data or Warmup Baseline Notice
+        if series.past_actual.len() < 2 {
+            let empty_font = ns_font(8.5, FONT_WEIGHT_MEDIUM, false);
+            draw_text(
+                "Collecting telemetry baseline...",
+                Rect::new(plot.x, plot.y + (plot.h - 11.0) * 0.5, plot.w, 11.0),
+                empty_font,
+                c.tertiary_label,
+                TextAlign::Center,
+            );
+        } else {
+            let past_rect = Rect::new(plot.x, plot.y, now_x - plot.x, plot.h);
+            let past_actual_pts = normalize_series(&series.past_actual, past_rect, range);
+
+            // Extract contiguous `Some(v)` runs from `past_predicted` aligned to `past_actual`
+            let n_past = series.past_actual.len();
+            let denom = (n_past - 1) as f64;
+            let pred_len = n_past.min(series.past_predicted.len());
+
+            let mut pred_runs: Vec<(Vec<Point>, Vec<Point>)> = Vec::new();
+            let mut cur_pred_run: Vec<Point> = Vec::new();
+            let mut cur_act_run: Vec<Point> = Vec::new();
+            for i in 0..pred_len {
+                if let Some(pv) = series.past_predicted[i] {
+                    if pv.is_finite() {
+                        let px = past_rect.x + (i as f64 / denom) * past_rect.w;
+                        let py = forecast_val_to_y(pv, plot, range);
+                        cur_pred_run.push(Point { x: px, y: py });
+                        cur_act_run.push(past_actual_pts[i]);
+                        continue;
+                    }
+                }
+                if !cur_pred_run.is_empty() {
+                    pred_runs.push((
+                        std::mem::take(&mut cur_act_run),
+                        std::mem::take(&mut cur_pred_run),
+                    ));
+                }
+            }
+            if !cur_pred_run.is_empty() {
+                pred_runs.push((cur_act_run, cur_pred_run));
+            }
+
+            // Subtle translucent error-gap fill between `past_actual` and `past_predicted`
+            let err_fill =
+                ThemeColors::with_alpha(past_pred_color, if c.grayscale { 0.11 } else { 0.13 });
+            for (act_run, pred_run) in &pred_runs {
+                if pred_run.len() >= 2 {
+                    fill_band_polygon(act_run, pred_run, err_fill);
+                }
+            }
+
+            // Left half: `past_actual` as crisp `LineStyle::Solid` area series
+            draw_area_series_styled(
+                &past_actual_pts,
+                plot.bottom(),
+                actual_color,
+                1.55,
+                if c.grayscale { 0.12 } else { 0.14 },
+                0.01,
+                LineStyle::Solid,
+            );
+
+            // Left half: `past_predicted` contiguous runs as `LineStyle::Dashed` overlay
+            for (_, pred_run) in &pred_runs {
+                if pred_run.len() >= 2 {
+                    draw_line_series_styled(
+                        pred_run,
+                        past_pred_color,
+                        if c.grayscale { 1.45 } else { 1.35 },
+                        LineStyle::Dashed,
+                    );
+                } else if let Some(&pt) = pred_run.first() {
+                    draw_circle_dot(pt.x, pt.y, 1.5, past_pred_color);
+                }
+            }
+
+            // Right half (`NOW .. +5m`): confidence corridor + projected forecast trajectory
+            let anchor_pt = *past_actual_pts.last().unwrap();
+            let future_w = plot.right() - now_x;
+            let n_fut = series.future_predicted.len();
+
+            if n_fut > 0 && future_w > 1.0 {
+                let x_for = |j: usize| -> f64 {
+                    now_x + ((j + 1) as f64 / n_fut as f64) * future_w
+                };
+
+                // Translucent confidence corridor (`future_low .. future_high`), anchored at `NOW`
+                let band_len = n_fut
+                    .min(series.future_low.len())
+                    .min(series.future_high.len());
+                if band_len > 0 {
+                    let mut hi_pts = Vec::with_capacity(band_len + 1);
+                    let mut lo_pts = Vec::with_capacity(band_len + 1);
+                    hi_pts.push(anchor_pt);
+                    lo_pts.push(anchor_pt);
+                    for j in 0..band_len {
+                        let fx = x_for(j);
+                        hi_pts.push(Point {
+                            x: fx,
+                            y: forecast_val_to_y(series.future_high[j], plot, range),
+                        });
+                        lo_pts.push(Point {
+                            x: fx,
+                            y: forecast_val_to_y(series.future_low[j], plot, range),
+                        });
+                    }
+                    let band_alpha = if c.high_contrast { 0.20 } else { 0.15 };
+                    fill_band_polygon(
+                        &hi_pts,
+                        &lo_pts,
+                        ThemeColors::with_alpha(future_color, band_alpha),
+                    );
+                }
+
+                // Projected forecast trajectory anchored smoothly at `(now_x, last_actual_y)`
+                let mut fut_pts = Vec::with_capacity(n_fut + 1);
+                fut_pts.push(anchor_pt);
+                for (j, &fv) in series.future_predicted.iter().enumerate() {
+                    fut_pts.push(Point {
+                        x: x_for(j),
+                        y: forecast_val_to_y(fv, plot, range),
+                    });
+                }
+                draw_line_series_styled(&fut_pts, future_color, 1.55, LineStyle::DashDot);
+
+                // Crisp endpoint marker at `+5m`
+                if let Some(&end_pt) = fut_pts.last() {
+                    draw_circle_dot(end_pt.x, end_pt.y, 2.0, future_color);
+                }
+            }
+
+            // Crisp live anchor marker at `NOW`
+            draw_circle_dot(anchor_pt.x, anchor_pt.y, 2.2, actual_color);
+        }
+
+        // 4. Bottom Micro X-Axis Labels (`-5m`, `NOW`, `+5m`)
+        let xaxis_y = chart_box.bottom() + 1.0;
+        draw_text(
+            "-5m",
+            Rect::new(plot.x, xaxis_y, 32.0, FORECAST_XAXIS_H - 1.0),
+            axis_font,
+            c.tertiary_label,
+            TextAlign::Left,
+        );
+        draw_text(
+            "NOW",
+            Rect::new(now_x - 18.0, xaxis_y, 36.0, FORECAST_XAXIS_H - 1.0),
+            axis_font,
+            c.tertiary_label,
+            TextAlign::Center,
+        );
+        draw_text(
+            "+5m",
+            Rect::new(plot.right() - 32.0, xaxis_y, 32.0, FORECAST_XAXIS_H - 1.0),
+            axis_font,
+            c.tertiary_label,
+            TextAlign::Right,
+        );
     }
 }

@@ -30,6 +30,14 @@ impl TempScale {
     }
 
     #[inline]
+    pub fn convert_delta(self, delta_celsius: f32) -> f32 {
+        match self {
+            TempScale::Celsius => delta_celsius,
+            TempScale::Fahrenheit => delta_celsius * 9.0 / 5.0,
+        }
+    }
+
+    #[inline]
     pub fn symbol(self) -> &'static str {
         match self {
             TempScale::Celsius => "°C",
@@ -55,6 +63,7 @@ pub struct RenderVisibility {
     pub show_memory: bool,
     pub show_activity: bool,
     pub show_processes: bool,
+    pub show_forecast: bool,
 }
 
 impl Default for RenderVisibility {
@@ -66,6 +75,7 @@ impl Default for RenderVisibility {
             show_memory: true,
             show_activity: true,
             show_processes: true,
+            show_forecast: false,
         }
     }
 }
@@ -189,6 +199,42 @@ pub struct ActivitySnapshot {
     pub net_out_bps: u64,
 }
 
+/// Summary of current, 5-minute predicted value, and rolling forecast error for one metric.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ForecastMetricSummary {
+    pub current: f32,
+    pub predicted_5m: f32,
+    pub mae: Option<f32>,
+    pub rmse: Option<f32>,
+    pub delta_5m: f32,
+}
+
+/// Dual-zone past actual-vs-predicted and future +5m forecast timeline series.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ForecastTimelineSeries {
+    pub past_actual: Vec<f32>,
+    pub past_predicted: Vec<Option<f32>>,
+    pub future_predicted: Vec<f32>,
+    pub future_low: Vec<f32>,
+    pub future_high: Vec<f32>,
+}
+
+/// Complete 5-minute forecast and actual-vs-predicted comparison snapshot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ForecastSnapshot {
+    pub enabled: bool,
+    pub elapsed_secs: u32,
+    pub comparison_lag_secs: u32,
+    pub matured_pairs: usize,
+    pub algorithm_name: String,
+    pub cpu_load: ForecastMetricSummary,
+    pub cpu_temp_c: Option<ForecastMetricSummary>,
+    pub ram_pct: ForecastMetricSummary,
+    pub soc_power_w: ForecastMetricSummary,
+    pub cpu_timeline: ForecastTimelineSeries,
+    pub temp_timeline: ForecastTimelineSeries,
+}
+
 /// Complete rendering snapshot for all native AppKit dashboard cards and HUD.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DashboardSnapshot {
@@ -217,6 +263,9 @@ pub struct DashboardSnapshot {
     pub top_cpu_processes: Vec<ProcessSample>,
     pub top_ram_processes: Vec<ProcessSample>,
     pub processes_warming_up: bool,
+
+    // 5-Minute Forecast & Comparison
+    pub forecast: ForecastSnapshot,
 
     // Rolling histories
     pub history: HistorySeries,
@@ -248,6 +297,7 @@ impl Default for DashboardSnapshot {
             top_cpu_processes: Vec::new(),
             top_ram_processes: Vec::new(),
             processes_warming_up: false,
+            forecast: ForecastSnapshot::default(),
             history: HistorySeries::default(),
             visibility: RenderVisibility::default(),
             temp_scale: TempScale::Celsius,
@@ -257,7 +307,7 @@ impl Default for DashboardSnapshot {
     }
 }
 
-/// Identifies each of the 6 custom `NSView` dashboard cards.
+/// Identifies each of the 7 custom `NSView` dashboard cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(isize)]
 pub enum CardKind {
@@ -267,16 +317,20 @@ pub enum CardKind {
     Memory = 3,
     Activity = 4,
     Processes = 5,
+    Forecast = 6,
 }
 
 impl CardKind {
-    pub const ALL: [CardKind; 6] = [
+    pub const COUNT: usize = 7;
+
+    pub const ALL: [CardKind; Self::COUNT] = [
         CardKind::Header,
         CardKind::Cpu,
         CardKind::Thermal,
         CardKind::Memory,
         CardKind::Activity,
         CardKind::Processes,
+        CardKind::Forecast,
     ];
 
     pub fn as_tag(self) -> isize {
@@ -291,6 +345,7 @@ impl CardKind {
             3 => Some(CardKind::Memory),
             4 => Some(CardKind::Activity),
             5 => Some(CardKind::Processes),
+            6 => Some(CardKind::Forecast),
             _ => None,
         }
     }
@@ -302,6 +357,7 @@ impl CardKind {
             CardKind::Memory => vis.show_memory,
             CardKind::Activity => vis.show_activity,
             CardKind::Processes => vis.show_processes,
+            CardKind::Forecast => vis.show_forecast,
         }
     }
 }
@@ -530,6 +586,7 @@ impl DashboardSnapshot {
                 ProcessSample { pid: 720, name: "Docker".into(), cpu_pct: 1.8, mem_bytes: 545_259_520 },
             ],
             processes_warming_up: false,
+            forecast: ForecastSnapshot::default(),
             history: HistorySeries {
                 cpu_load,
                 p_core_load,
@@ -550,5 +607,154 @@ impl DashboardSnapshot {
             high_contrast_borders: true,
             theme_style: ThemeStyle::Default,
         }
+    }
+
+    /// Apple M4 sample snapshot with `show_forecast = true` and a fully matured
+    /// 5-minute actual-vs-predicted + 5-minute future forecast dataset.
+    pub fn sample_apple_m4_with_forecast() -> Self {
+        let mut snap = Self::sample_apple_m4();
+        snap.visibility.show_forecast = true;
+
+        let n_past = 30usize;
+        let n_fut = 30usize;
+
+        let mut cpu_past_actual = Vec::with_capacity(n_past);
+        let mut cpu_past_pred = Vec::with_capacity(n_past);
+        let mut temp_past_actual = Vec::with_capacity(n_past);
+        let mut temp_past_pred = Vec::with_capacity(n_past);
+
+        let mut cpu_abs_err = 0.0_f32;
+        let mut cpu_sq_err = 0.0_f32;
+        let mut temp_abs_err = 0.0_f32;
+        let mut temp_sq_err = 0.0_f32;
+
+        for i in 0..n_past {
+            let t = i as f32 / (n_past as f32 - 1.0);
+            // Realistic past 5-minute CPU load curve ending cleanly at 31.8%
+            let wave = (t * 6.2).sin() * 6.8 + (t * 11.0 + 0.6).cos() * 3.2;
+            let burst = if (12..22).contains(&i) {
+                let b = ((i - 12) as f32 / 10.0 * std::f32::consts::PI).sin();
+                b * 18.5
+            } else {
+                0.0
+            };
+            let raw_cpu = 26.5 + t * 5.3 + wave + burst;
+            let actual_cpu = if i == n_past - 1 {
+                31.8
+            } else {
+                raw_cpu.clamp(8.0, 92.0)
+            };
+            // Earlier 5m-ago forecast: smoother, slightly lagged around the burst (~2.9% MAE)
+            let pred_cpu = (actual_cpu - 4.2 * (t * 5.2 + 0.35).sin() + 2.1 * (t * 8.5).cos()
+                - burst * 0.32)
+                .clamp(8.0, 92.0);
+            let e_cpu = (actual_cpu - pred_cpu).abs();
+            cpu_abs_err += e_cpu;
+            cpu_sq_err += e_cpu * e_cpu;
+
+            cpu_past_actual.push(actual_cpu);
+            cpu_past_pred.push(Some(pred_cpu));
+
+            // Realistic past 5-minute CPU temp curve (°C) ending cleanly at 49.2°C
+            let raw_temp = 45.2 + t * 4.0 + (t * 4.8).sin() * 2.1 + burst * 0.24;
+            let actual_temp = if i == n_past - 1 {
+                49.2
+            } else {
+                raw_temp.clamp(36.0, 82.0)
+            };
+            let pred_temp = (actual_temp - 1.15 * (t * 4.4 + 0.5).sin() + 0.55 * (t * 7.5).cos()
+                - burst * 0.06)
+                .clamp(36.0, 82.0);
+            let e_temp = (actual_temp - pred_temp).abs();
+            temp_abs_err += e_temp;
+            temp_sq_err += e_temp * e_temp;
+
+            temp_past_actual.push(actual_temp);
+            temp_past_pred.push(Some(pred_temp));
+        }
+
+        let cpu_mae = cpu_abs_err / n_past as f32;
+        let cpu_rmse = (cpu_sq_err / n_past as f32).sqrt();
+        let temp_mae = temp_abs_err / n_past as f32;
+        let temp_rmse = (temp_sq_err / n_past as f32).sqrt();
+
+        let mut cpu_fut_pred = Vec::with_capacity(n_fut);
+        let mut cpu_fut_low = Vec::with_capacity(n_fut);
+        let mut cpu_fut_high = Vec::with_capacity(n_fut);
+        let mut temp_fut_pred = Vec::with_capacity(n_fut);
+        let mut temp_fut_low = Vec::with_capacity(n_fut);
+        let mut temp_fut_high = Vec::with_capacity(n_fut);
+
+        for j in 0..n_fut {
+            let h = (j + 1) as f32;
+            let frac = h / n_fut as f32;
+            // Damped exponential rise toward 38.4% CPU and 53.4°C temp
+            let damp = 1.0 - (-2.3 * frac).exp();
+            let norm_damp = damp / (1.0 - (-2.3_f32).exp());
+
+            let c_pred = (31.8 + 6.6 * norm_damp).clamp(0.0, 100.0);
+            let c_band = 1.6 + 1.35 * h.sqrt();
+            cpu_fut_pred.push(c_pred);
+            cpu_fut_low.push((c_pred - c_band).clamp(0.0, 100.0));
+            cpu_fut_high.push((c_pred + c_band).clamp(0.0, 100.0));
+
+            let t_pred = (49.2 + 4.2 * norm_damp).clamp(20.0, 115.0);
+            let t_band = 0.7 + 0.55 * h.sqrt();
+            temp_fut_pred.push(t_pred);
+            temp_fut_low.push((t_pred - t_band).clamp(20.0, 115.0));
+            temp_fut_high.push((t_pred + t_band).clamp(20.0, 115.0));
+        }
+
+        snap.forecast = ForecastSnapshot {
+            enabled: true,
+            elapsed_secs: 600,
+            comparison_lag_secs: 300,
+            matured_pairs: n_past,
+            algorithm_name: "Holt Damped + Thermal".to_string(),
+            cpu_load: ForecastMetricSummary {
+                current: 31.8,
+                predicted_5m: 38.4,
+                mae: Some(cpu_mae),
+                rmse: Some(cpu_rmse),
+                delta_5m: 6.6,
+            },
+            cpu_temp_c: Some(ForecastMetricSummary {
+                current: 49.2,
+                predicted_5m: 53.4,
+                mae: Some(temp_mae),
+                rmse: Some(temp_rmse),
+                delta_5m: 4.2,
+            }),
+            ram_pct: ForecastMetricSummary {
+                current: 60.0,
+                predicted_5m: 62.4,
+                mae: Some(0.9),
+                rmse: Some(1.2),
+                delta_5m: 2.4,
+            },
+            soc_power_w: ForecastMetricSummary {
+                current: 6.8,
+                predicted_5m: 8.1,
+                mae: Some(0.6),
+                rmse: Some(0.8),
+                delta_5m: 1.3,
+            },
+            cpu_timeline: ForecastTimelineSeries {
+                past_actual: cpu_past_actual,
+                past_predicted: cpu_past_pred,
+                future_predicted: cpu_fut_pred,
+                future_low: cpu_fut_low,
+                future_high: cpu_fut_high,
+            },
+            temp_timeline: ForecastTimelineSeries {
+                past_actual: temp_past_actual,
+                past_predicted: temp_past_pred,
+                future_predicted: temp_fut_pred,
+                future_low: temp_fut_low,
+                future_high: temp_fut_high,
+            },
+        };
+
+        snap
     }
 }

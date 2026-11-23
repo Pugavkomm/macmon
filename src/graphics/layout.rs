@@ -1,7 +1,9 @@
 //! Pure, unit-tested chart normalization, segmented bar, per-core grid,
 //! thermal color stop, and dynamic card height layout math.
 
-use super::model::{CardKind, CoreSample, DashboardSnapshot, MemorySnapshot};
+use super::model::{
+    CardKind, CoreSample, DashboardSnapshot, ForecastTimelineSeries, MemorySnapshot,
+};
 
 /// Fixed logical width of every dropdown card `NSView` in points.
 pub const CARD_WIDTH: f64 = 336.0;
@@ -148,6 +150,51 @@ pub fn compute_temp_range(cpu_series: &[f32], gpu_series: &[f32]) -> ChartRange 
 
     let min_step = (((lo - 6.0) / 5.0).floor() * 5.0).clamp(20.0, 50.0);
     let max_step = (((hi + 8.0) / 5.0).ceil() * 5.0).clamp(min_step + 25.0, 110.0);
+    ChartRange {
+        min: min_step,
+        max: max_step,
+    }
+}
+
+/// Auto-scaled temperature range in °C across past actual, past predicted, and future corridor.
+pub fn compute_forecast_temp_range(series: &ForecastTimelineSeries) -> ChartRange {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+
+    let mut consider = |v: f32| {
+        if v.is_finite() && v > 0.0 {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    };
+
+    for &v in &series.past_actual {
+        consider(v);
+    }
+    for &opt in &series.past_predicted {
+        if let Some(v) = opt {
+            consider(v);
+        }
+    }
+    for &v in &series.future_predicted {
+        consider(v);
+    }
+    for &v in &series.future_low {
+        consider(v);
+    }
+    for &v in &series.future_high {
+        consider(v);
+    }
+
+    if !lo.is_finite() || !hi.is_finite() {
+        return ChartRange {
+            min: 30.0,
+            max: 90.0,
+        };
+    }
+
+    let min_step = (((lo - 4.0) / 5.0).floor() * 5.0).clamp(15.0, 60.0);
+    let max_step = (((hi + 5.0) / 5.0).ceil() * 5.0).clamp(min_step + 20.0, 115.0);
     ChartRange {
         min: min_step,
         max: max_step,
@@ -460,6 +507,19 @@ pub const PROCESS_ROW_H: f64 = 14.5;
 pub const PROCESS_ROW_GAP: f64 = 2.0;
 pub const MAX_DISPLAYED_PROCESSES: usize = 5;
 
+// 5-Minute Forecast & Comparison card internal geometry
+pub const FORECAST_TILES_H: f64 = 38.0;
+pub const FORECAST_CHART_BOX_H: f64 = 62.0;
+pub const FORECAST_XAXIS_H: f64 = 10.0;
+pub const FORECAST_FOOTER_H: f64 = 13.0;
+
+/// Returns whether the Forecast card should render the secondary CPU Temp comparison chart.
+pub fn has_forecast_temp_chart(snapshot: &DashboardSnapshot) -> bool {
+    snapshot.forecast.cpu_temp_c.is_some()
+        || !snapshot.forecast.temp_timeline.past_actual.is_empty()
+        || !snapshot.forecast.temp_timeline.future_predicted.is_empty()
+}
+
 /// Computes the exact required height (in points) for any card given visibility & data counts.
 pub fn card_height(kind: CardKind, snapshot: &DashboardSnapshot) -> f64 {
     let vis = snapshot.visibility;
@@ -550,6 +610,23 @@ pub fn card_height(kind: CardKind, snapshot: &DashboardSnapshot) -> f64 {
             let rows_h =
                 rows as f64 * PROCESS_ROW_H + (rows.saturating_sub(1) as f64) * PROCESS_ROW_GAP;
             let h = vertical_chrome + SECTION_HEADER_H + 5.0 + PROCESS_SUBHEADER_H + 3.0 + rows_h;
+            h.ceil()
+        }
+
+        CardKind::Forecast => {
+            if !vis.show_forecast {
+                return 0.0;
+            }
+            let mut h = vertical_chrome + SECTION_HEADER_H + 6.0 + FORECAST_TILES_H;
+            if vis.show_charts {
+                // Chart 1: CPU Load Forecast vs Actual
+                h += 7.0 + LEGEND_ROW_H + 2.0 + FORECAST_CHART_BOX_H + FORECAST_XAXIS_H;
+                // Chart 2: CPU Temp Forecast vs Actual (when temp data is available)
+                if has_forecast_temp_chart(snapshot) {
+                    h += 6.0 + LEGEND_ROW_H + 2.0 + FORECAST_CHART_BOX_H + FORECAST_XAXIS_H;
+                }
+            }
+            h += 6.0 + FORECAST_FOOTER_H;
             h.ceil()
         }
     }
