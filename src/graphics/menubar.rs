@@ -24,6 +24,15 @@ const NS_LINE_JOIN_ROUND: usize = 1;
 /// Returned `NSImage*` is **autoreleased**; call within `with_autorelease_pool`
 /// so repeated ticks leak zero memory.
 pub fn render_menubar_widget_image(cpu_history: &[f32], cpu_pct: f32, ram_pct: f32) -> Id {
+    render_menubar_widget_image_with_contrast(cpu_history, cpu_pct, ram_pct, false)
+}
+
+pub fn render_menubar_widget_image_with_contrast(
+    cpu_history: &[f32],
+    cpu_pct: f32,
+    ram_pct: f32,
+    high_contrast: bool,
+) -> Id {
     unsafe {
         let scale = 2.0_f64;
         let pixels_w = (MENUBAR_WIDGET_W * scale).round() as isize;
@@ -60,7 +69,7 @@ pub fn render_menubar_widget_image(cpu_history: &[f32], cpu_pct: f32, ram_pct: f
             let _: () = msg_send![gc_cls, setCurrentContext: ctx];
             let _: () = msg_send![ctx, setShouldAntialias: YES as BOOL];
 
-            draw_menubar_widget_content(cpu_history, cpu_pct, ram_pct);
+            draw_menubar_widget_content(cpu_history, cpu_pct, ram_pct, high_contrast);
 
             let _: () = msg_send![ctx, flushGraphics];
             let _: () = msg_send![gc_cls, restoreGraphicsState];
@@ -78,13 +87,21 @@ pub fn render_menubar_widget_image(cpu_history: &[f32], cpu_pct: f32, ram_pct: f
 
 /// Draws the vector widget in non-flipped `NSBitmapImageRep` coordinates
 /// (`y = 0` at bottom, `y = 16` at top) using black + alpha for template rendering.
-unsafe fn draw_menubar_widget_content(cpu_history: &[f32], cpu_pct: f32, ram_pct: f32) {
+unsafe fn draw_menubar_widget_content(
+    cpu_history: &[f32],
+    cpu_pct: f32,
+    ram_pct: f32,
+    high_contrast: bool,
+) {
     unsafe {
         let color_cls = Class::get("NSColor").expect("NSColor");
         let bp_cls = Class::get("NSBezierPath").expect("NSBezierPath");
 
         let black: Id = msg_send![color_cls, blackColor];
-        let border_col: Id = msg_send![black, colorWithAlphaComponent: 0.55f64];
+        let border_col: Id = msg_send![
+            black,
+            colorWithAlphaComponent: if high_contrast { 0.85f64 } else { 0.55f64 }
+        ];
         let bg_col: Id = msg_send![black, colorWithAlphaComponent: 0.12f64];
         let area_col: Id = msg_send![black, colorWithAlphaComponent: 0.32f64];
         let ram_track_col: Id = msg_send![black, colorWithAlphaComponent: 0.20f64];
@@ -153,7 +170,7 @@ unsafe fn draw_menubar_widget_content(cpu_history: &[f32], cpu_pct: f32, ram_pct
         let _: () = msg_send![gc_cls, restoreGraphicsState];
 
         // Hairline rounded border around CPU box
-        let _: () = msg_send![box_path, setLineWidth: 0.9f64];
+        let _: () = msg_send![box_path, setLineWidth: if high_contrast { 1.15f64 } else { 0.9f64 }];
         let _: () = msg_send![border_col, setStroke];
         let _: () = msg_send![box_path, stroke];
 
@@ -180,7 +197,7 @@ unsafe fn draw_menubar_widget_content(cpu_history: &[f32], cpu_pct: f32, ram_pct
             let _: () = msg_send![gc_cls, restoreGraphicsState];
         }
 
-        let _: () = msg_send![ram_track, setLineWidth: 0.85f64];
+        let _: () = msg_send![ram_track, setLineWidth: if high_contrast { 1.05f64 } else { 0.85f64 }];
         let _: () = msg_send![border_col, setStroke];
         let _: () = msg_send![ram_track, stroke];
     }

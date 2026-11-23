@@ -151,7 +151,7 @@ extern "C" fn hud_view_draw_rect(this: &Object, _cmd: Sel, _dirty: NSRect) {
             Err(p) => p.into_inner().clone(),
         };
         let bounds: NSRect = msg_send![this, bounds];
-        let colors = ThemeColors::current();
+        let colors = ThemeColors::for_contrast(snapshot.high_contrast_borders);
         draw_hud(&snapshot, bounds.size.width.max(HUD_WIDTH), bounds.size.height.max(HUD_HEIGHT), &colors);
     });
 }
@@ -388,8 +388,8 @@ pub(crate) unsafe fn draw_hud(s: &DashboardSnapshot, w: f64, h: f64, c: &ThemeCo
         super::objc_helpers::stroke_rounded_rect(
             outer,
             HUD_CORNER_RADIUS - 0.5,
-            0.75,
-            ThemeColors::with_alpha(c.label, 0.16),
+            c.hud_border_w,
+            c.hud_border,
         );
 
         let pad_x = 10.0;
@@ -399,11 +399,21 @@ pub(crate) unsafe fn draw_hud(s: &DashboardSnapshot, w: f64, h: f64, c: &ThemeCo
         let close_w = 14.0;
         let close_x = w - pad_x - close_w;
         let close_rect = Rect::new(close_x, 6.5, close_w, 14.0);
-        fill_rounded_rect(
-            close_rect,
-            4.0,
-            ThemeColors::with_alpha(c.label, 0.08),
-        );
+        if c.high_contrast {
+            fill_and_stroke_rounded_rect(
+                close_rect,
+                4.0,
+                ThemeColors::with_alpha(c.label, 0.08),
+                c.sub_border,
+                0.6,
+            );
+        } else {
+            fill_rounded_rect(
+                close_rect,
+                4.0,
+                ThemeColors::with_alpha(c.label, 0.08),
+            );
+        }
         let close_font = ns_font(9.5, FONT_WEIGHT_BOLD, false);
         draw_text(
             "×",
@@ -422,7 +432,8 @@ pub(crate) unsafe fn draw_hud(s: &DashboardSnapshot, w: f64, h: f64, c: &ThemeCo
             14.5,
             pill_font,
             ThemeColors::with_alpha(c.orange, 0.15),
-            ThemeColors::with_alpha(c.orange, 0.34),
+            c.accent_border(c.orange),
+            c.pill_border_w,
             c.label,
             Some(c.orange),
         );
@@ -444,7 +455,8 @@ pub(crate) unsafe fn draw_hud(s: &DashboardSnapshot, w: f64, h: f64, c: &ThemeCo
             14.5,
             pill_font,
             ThemeColors::with_alpha(temp_col, 0.14),
-            ThemeColors::with_alpha(temp_col, 0.32),
+            c.accent_border(temp_col),
+            c.pill_border_w,
             c.label,
             Some(temp_col),
         );
@@ -544,8 +556,8 @@ pub(crate) unsafe fn draw_hud(s: &DashboardSnapshot, w: f64, h: f64, c: &ThemeCo
                 rect,
                 5.5,
                 c.pill_bg,
-                ThemeColors::with_alpha(*accent, 0.25),
-                0.5,
+                c.accent_border(*accent),
+                c.pill_border_w,
             );
             draw_text(
                 lbl,
@@ -587,8 +599,8 @@ pub(crate) unsafe fn draw_hud(s: &DashboardSnapshot, w: f64, h: f64, c: &ThemeCo
             spark_box,
             5.0,
             c.chart_bg,
-            ThemeColors::with_alpha(c.label, 0.08),
-            0.5,
+            c.sub_border,
+            c.sub_border_w,
         );
 
         let leg_font = ns_font(7.0, FONT_WEIGHT_SEMIBOLD, false);
@@ -624,7 +636,7 @@ pub(crate) unsafe fn draw_hud(s: &DashboardSnapshot, w: f64, h: f64, c: &ThemeCo
                 x: plot.right(),
                 y: plot.y + plot.h * 0.5,
             },
-            0.5,
+            c.divider_w,
             c.grid_line,
             true,
         );

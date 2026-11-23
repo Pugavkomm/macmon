@@ -205,15 +205,29 @@ pub struct ThemeColors {
     // Adaptive translucent surfaces derived from dynamic `labelColor`
     pub card_fill: Id,
     pub card_border: Id,
+    pub card_border_w: f64,
+    pub sub_border: Id,
+    pub sub_border_w: f64,
+    pub pill_border_alpha: f64,
+    pub pill_border_w: f64,
+    pub divider_w: f64,
+    pub hud_border: Id,
+    pub hud_border_w: f64,
     pub chart_bg: Id,
     pub track_fill: Id,
     pub grid_line: Id,
     pub pill_bg: Id,
+    pub high_contrast: bool,
 }
 
 impl ThemeColors {
-    /// Fetches autoreleased dynamic macOS system colors.
+    /// Fetches autoreleased dynamic macOS system colors using standard border tokens.
     pub fn current() -> Self {
+        Self::for_contrast(false)
+    }
+
+    /// Fetches autoreleased dynamic macOS system colors with standard or high-contrast borders.
+    pub fn for_contrast(high_contrast: bool) -> Self {
         unsafe {
             let cls = Class::get("NSColor").expect("NSColor class");
             let label: Id = msg_send![cls, labelColor];
@@ -232,11 +246,32 @@ impl ThemeColors {
             let amber: Id =
                 msg_send![cls, colorWithSRGBRed:0.95f64 green:0.66f64 blue:0.10f64 alpha:1.0f64];
 
-            let card_fill: Id = msg_send![label, colorWithAlphaComponent: 0.055f64];
-            let card_border: Id = msg_send![label, colorWithAlphaComponent: 0.11f64];
+            let (
+                card_fill_a,
+                card_border_a,
+                card_border_w,
+                sub_border_a,
+                sub_border_w,
+                pill_border_alpha,
+                pill_border_w,
+                grid_line_a,
+                divider_w,
+                hud_border_a,
+                hud_border_w,
+                track_fill_a,
+            ) = if high_contrast {
+                (0.06, 0.28, 1.0, 0.20, 0.85, 0.58, 0.9, 0.16, 0.85, 0.34, 1.25, 0.13)
+            } else {
+                (0.055, 0.11, 0.5, 0.08, 0.5, 0.32, 0.5, 0.10, 0.5, 0.16, 0.75, 0.11)
+            };
+
+            let card_fill: Id = msg_send![label, colorWithAlphaComponent: card_fill_a];
+            let card_border: Id = msg_send![label, colorWithAlphaComponent: card_border_a];
+            let sub_border: Id = msg_send![label, colorWithAlphaComponent: sub_border_a];
+            let hud_border: Id = msg_send![label, colorWithAlphaComponent: hud_border_a];
             let chart_bg: Id = msg_send![label, colorWithAlphaComponent: 0.04f64];
-            let track_fill: Id = msg_send![label, colorWithAlphaComponent: 0.11f64];
-            let grid_line: Id = msg_send![label, colorWithAlphaComponent: 0.10f64];
+            let track_fill: Id = msg_send![label, colorWithAlphaComponent: track_fill_a];
+            let grid_line: Id = msg_send![label, colorWithAlphaComponent: grid_line_a];
             let pill_bg: Id = msg_send![label, colorWithAlphaComponent: 0.065f64];
 
             Self {
@@ -255,16 +290,29 @@ impl ThemeColors {
                 amber,
                 card_fill,
                 card_border,
+                card_border_w,
+                sub_border,
+                sub_border_w,
+                pill_border_alpha,
+                pill_border_w,
+                divider_w,
+                hud_border,
+                hud_border_w,
                 chart_bg,
                 track_fill,
                 grid_line,
                 pill_bg,
+                high_contrast,
             }
         }
     }
 
     pub fn with_alpha(color: Id, alpha: f64) -> Id {
         unsafe { msg_send![color, colorWithAlphaComponent: alpha] }
+    }
+
+    pub fn accent_border(&self, accent: Id) -> Id {
+        Self::with_alpha(accent, self.pill_border_alpha)
     }
 }
 
@@ -484,6 +532,7 @@ pub unsafe fn draw_pill_badge_right(
     font: Id,
     bg_color: Id,
     border_color: Id,
+    border_width: f64,
     text_color: Id,
     dot_color: Option<Id>,
 ) -> f64 {
@@ -494,7 +543,7 @@ pub unsafe fn draw_pill_badge_right(
         let pill_w = text_w + dot_extra + pad_x * 2.0;
         let x = right_x - pill_w;
         let pill_rect = Rect::new(x, top_y, pill_w, height);
-        fill_and_stroke_rounded_rect(pill_rect, 5.0, bg_color, border_color, 0.5);
+        fill_and_stroke_rounded_rect(pill_rect, 5.0, bg_color, border_color, border_width);
 
         let text_x = if let Some(dc) = dot_color {
             draw_circle_dot(x + pad_x + 2.5, top_y + height * 0.5, 2.5, dc);

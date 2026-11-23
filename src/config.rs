@@ -138,6 +138,8 @@ pub struct AppConfig {
     pub sections: DropdownSections,
     #[serde(default)]
     pub hud: HudConfig,
+    #[serde(default = "default_true")]
+    pub high_contrast_borders: bool,
 }
 
 impl Default for AppConfig {
@@ -149,6 +151,7 @@ impl Default for AppConfig {
             menubar: MenuBarConfig::default(),
             sections: DropdownSections::default(),
             hud: HudConfig::default(),
+            high_contrast_borders: true,
         }
     }
 }
@@ -211,6 +214,7 @@ mod tests {
         assert!(!cfg.hud.enabled);
         assert_eq!(cfg.hud.x, None);
         assert_eq!(cfg.hud.y, None);
+        assert!(cfg.high_contrast_borders);
     }
 
     #[test]
@@ -247,6 +251,7 @@ mod tests {
         assert!(cfg.sections.show_activity);
         assert!(cfg.sections.show_processes);
         assert!(!cfg.hud.enabled);
+        assert!(cfg.high_contrast_borders);
     }
 
     #[test]
@@ -274,6 +279,7 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str(v2_json).expect("v2.0.0 JSON should parse");
         assert!(cfg.sections.show_processes);
         assert_eq!(cfg.hud, HudConfig::default());
+        assert!(cfg.high_contrast_borders);
     }
 
     #[test]
@@ -303,11 +309,15 @@ mod tests {
                 x: Some(1120),
                 y: Some(740),
             },
+            high_contrast_borders: false,
         };
 
         let json = serde_json::to_string_pretty(&original).expect("serialize config");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
         assert_eq!(parsed, original);
+
+        // Explicit explicit opt-out must persist cleanly
+        assert!(!parsed.high_contrast_borders);
     }
 
     #[test]

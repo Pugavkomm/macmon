@@ -407,6 +407,7 @@ pub fn sync_dashboard_snapshot(
 
     dst.visibility = render_visibility_from_config(config);
     dst.temp_scale = temp_scale_from_unit(config.temp_unit);
+    dst.high_contrast_borders = config.high_contrast_borders;
 }
 
 /// Synchronizes lazy top-process lists into `DashboardSnapshot` in-place.
@@ -727,6 +728,7 @@ pub const TAG_SEC_THERMALS: isize = 503;
 pub const TAG_SEC_MEMORY: isize = 504;
 pub const TAG_SEC_ACTIVITY: isize = 505;
 pub const TAG_SEC_PROCESSES: isize = 506;
+pub const TAG_HIGH_CONTRAST: isize = 507;
 
 // Temperature Unit Toggles
 pub const TAG_TEMP_CELSIUS: isize = 601;
@@ -758,6 +760,7 @@ pub fn apply_config_action(config: &mut AppConfig, tag: isize) -> bool {
         TAG_SEC_MEMORY => config.sections.show_memory = !config.sections.show_memory,
         TAG_SEC_ACTIVITY => config.sections.show_activity = !config.sections.show_activity,
         TAG_SEC_PROCESSES => config.sections.show_processes = !config.sections.show_processes,
+        TAG_HIGH_CONTRAST => config.high_contrast_borders = !config.high_contrast_borders,
         TAG_TOGGLE_HUD => config.hud.enabled = !config.hud.enabled,
 
         TAG_TEMP_CELSIUS => config.temp_unit = TempUnit::Celsius,
@@ -795,6 +798,7 @@ impl LazyRenderState {
         initial.app_version = env!("CARGO_PKG_VERSION").to_string();
         initial.visibility = render_visibility_from_config(config);
         initial.temp_scale = temp_scale_from_unit(config.temp_unit);
+        initial.high_contrast_borders = config.high_contrast_borders;
 
         Self {
             menu_is_open: AtomicBool::new(false),
@@ -955,6 +959,7 @@ impl LazyRenderState {
             guard.app_version = env!("CARGO_PKG_VERSION").to_string();
             guard.visibility = render_visibility_from_config(config);
             guard.temp_scale = temp_scale_from_unit(config.temp_unit);
+            guard.high_contrast_borders = config.high_contrast_borders;
         }
         sync_dashboard_processes(&mut guard, &self.latest_processes, self.processes_warming_up);
         self.needs_redraw.store(false, Ordering::SeqCst);
@@ -1011,6 +1016,7 @@ pub struct TrayUi {
     pub item_sec_memory: Id,
     pub item_sec_activity: Id,
     pub item_sec_processes: Id,
+    pub item_high_contrast: Id,
 
     // Temperature Unit items
     pub item_temp_celsius: Id,
@@ -1212,6 +1218,13 @@ impl TrayUi {
                 "Top Processes",
                 TAG_SEC_PROCESSES,
             );
+            add_separator(sections_menu);
+            let item_high_contrast = add_action_item(
+                sections_menu,
+                handler,
+                "High Contrast Borders",
+                TAG_HIGH_CONTRAST,
+            );
 
             // 8. Temperature Unit Submenu
             let temp_menu = add_submenu(menu, "Temperature Unit");
@@ -1301,6 +1314,7 @@ impl TrayUi {
                 item_sec_memory,
                 item_sec_activity,
                 item_sec_processes,
+                item_high_contrast,
 
                 item_temp_celsius,
                 item_temp_fahrenheit,
@@ -1356,10 +1370,11 @@ impl TrayUi {
                     .history
                     .cpu_load
                     .copy_ordered_into(&mut self.menubar_cpu_scratch);
-                let img = graphics::render_menubar_widget_image(
+                let img = graphics::render_menubar_widget_image_with_contrast(
                     &self.menubar_cpu_scratch,
                     m.cpu_load_pct,
                     m.ram_pct() as f32,
+                    self.config.high_contrast_borders,
                 );
                 let _: () = msg_send![self.status_button, setImage: img];
                 let pos = if title.is_empty() {
@@ -1584,6 +1599,7 @@ impl TrayUi {
             set_check(self.item_sec_memory, sec.show_memory);
             set_check(self.item_sec_activity, sec.show_activity);
             set_check(self.item_sec_processes, sec.show_processes);
+            set_check(self.item_high_contrast, self.config.high_contrast_borders);
 
             // HUD & Launch at login checkmarks
             set_check(self.item_toggle_hud, self.config.hud.enabled);
@@ -2152,6 +2168,7 @@ mod tests {
             TAG_SEC_MEMORY,
             TAG_SEC_ACTIVITY,
             TAG_SEC_PROCESSES,
+            TAG_HIGH_CONTRAST,
             TAG_TEMP_CELSIUS,
             TAG_TEMP_FAHRENHEIT,
         ];
@@ -2206,6 +2223,13 @@ mod tests {
         assert!(apply_config_action(&mut cfg, TAG_SEC_PROCESSES));
         assert!(!cfg.sections.show_processes);
 
+        // High Contrast Borders toggle (defaults to true)
+        assert!(cfg.high_contrast_borders);
+        assert!(apply_config_action(&mut cfg, TAG_HIGH_CONTRAST));
+        assert!(!cfg.high_contrast_borders);
+        assert!(apply_config_action(&mut cfg, TAG_HIGH_CONTRAST));
+        assert!(cfg.high_contrast_borders);
+
         // Floating HUD toggle
         assert!(!cfg.hud.enabled);
         assert!(apply_config_action(&mut cfg, TAG_TOGGLE_HUD));
@@ -2242,6 +2266,10 @@ mod tests {
         assert_eq!(snap.temp_scale, TempScale::Fahrenheit);
         assert!(!snap.visibility.show_per_core);
         assert!(snap.visibility.show_charts);
+        assert!(snap.high_contrast_borders);
+        cfg.high_contrast_borders = false;
+        let snap_std = build_dashboard_snapshot(&m, &hist, &cfg);
+        assert!(!snap_std.high_contrast_borders);
         assert_eq!(snap.history.cpu_load.len(), 2);
         assert_eq!(snap.history.cpu_temp_c.len(), 2);
         assert_eq!(snap.memory.pressure_pct, Some(24));

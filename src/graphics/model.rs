@@ -216,6 +216,7 @@ pub struct DashboardSnapshot {
     // Display preferences
     pub visibility: RenderVisibility,
     pub temp_scale: TempScale,
+    pub high_contrast_borders: bool,
 }
 
 impl Default for DashboardSnapshot {
@@ -241,6 +242,7 @@ impl Default for DashboardSnapshot {
             history: HistorySeries::default(),
             visibility: RenderVisibility::default(),
             temp_scale: TempScale::Celsius,
+            high_contrast_borders: true,
         }
     }
 }
@@ -535,6 +537,7 @@ impl DashboardSnapshot {
             },
             visibility: RenderVisibility::default(),
             temp_scale: TempScale::Celsius,
+            high_contrast_borders: true,
         }
     }
 }

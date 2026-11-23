@@ -127,7 +127,7 @@ extern "C" fn card_view_draw_rect(this: &Object, _cmd: Sel, _dirty_rect: NSRect)
             return;
         }
 
-        let colors = ThemeColors::current();
+        let colors = ThemeColors::for_contrast(snapshot.high_contrast_borders);
         draw_card(kind, &snapshot, view_w, view_h, &colors);
     });
 }
@@ -251,7 +251,7 @@ unsafe fn draw_card_surface(wl: CardWidthLayout, view_h: f64, c: &ThemeColors) {
         (view_h - CARD_OUTER_Y * 2.0).max(0.0),
     );
     unsafe {
-        fill_and_stroke_rounded_rect(box_rect, 8.0, c.card_fill, c.card_border, 0.5);
+        fill_and_stroke_rounded_rect(box_rect, 8.0, c.card_fill, c.card_border, c.card_border_w);
     }
 }
 
@@ -290,8 +290,8 @@ unsafe fn draw_grid_chart_frame(
             box_rect,
             5.5,
             c.chart_bg,
-            ThemeColors::with_alpha(c.label, 0.08),
-            0.5,
+            c.sub_border,
+            c.sub_border_w,
         );
 
         let axis_font = ns_font(7.5, FONT_WEIGHT_REGULAR, true);
@@ -313,7 +313,7 @@ unsafe fn draw_grid_chart_frame(
                     x: plot_rect.right(),
                     y: gy,
                 },
-                0.5,
+                c.divider_w,
                 c.grid_line,
                 dashed,
             );
@@ -366,7 +366,8 @@ unsafe fn draw_header_card(
             pill_h,
             pill_font,
             ThemeColors::with_alpha(c.orange, 0.14),
-            ThemeColors::with_alpha(c.orange, 0.34),
+            c.accent_border(c.orange),
+            c.pill_border_w,
             c.label,
             Some(c.orange),
         );
@@ -380,7 +381,8 @@ unsafe fn draw_header_card(
             pill_h,
             pill_font,
             ThemeColors::with_alpha(c.blue, 0.14),
-            ThemeColors::with_alpha(c.blue, 0.30),
+            c.accent_border(c.blue),
+            c.pill_border_w,
             c.blue,
             None,
         );
@@ -611,6 +613,14 @@ unsafe fn draw_cpu_card(
                         fill_rounded_rect(fill_rect, 2.0, fill_color);
                         restore_graphics_state();
                     }
+                    if c.high_contrast {
+                        super::objc_helpers::stroke_rounded_rect(
+                            bar.bar_track_rect,
+                            3.0,
+                            0.55,
+                            c.sub_border,
+                        );
+                    }
 
                     // Core label (`E0`, `P0`)
                     draw_text(
@@ -650,6 +660,9 @@ unsafe fn draw_cpu_card(
                         3.5,
                         c.blue,
                     );
+                }
+                if c.high_contrast {
+                    super::objc_helpers::stroke_rounded_rect(track, 3.5, 0.55, c.sub_border);
                 }
                 let pct = format!("{:.1}%", s.cpu_load_pct.clamp(0.0, 100.0));
                 draw_text(
@@ -807,6 +820,9 @@ unsafe fn draw_thermal_card(
                 let fill_w = (ratio * track.w).max(4.5);
                 let bar_color = thermal_color(sensor.temp_c, c);
                 fill_rounded_rect(Rect::new(track.x, track.y, fill_w, track.h), 2.25, bar_color);
+                if c.high_contrast {
+                    super::objc_helpers::stroke_rounded_rect(track, 2.25, 0.5, c.sub_border);
+                }
             }
         } else {
             let empty_font = ns_font(9.5, FONT_WEIGHT_REGULAR, false);
@@ -863,7 +879,8 @@ unsafe fn draw_memory_card(
                 16.0,
                 pill_font,
                 ThemeColors::with_alpha(accent, 0.16),
-                ThemeColors::with_alpha(accent, 0.36),
+                c.accent_border(accent),
+                c.pill_border_w,
                 c.label,
                 Some(accent),
             )
@@ -1040,8 +1057,8 @@ unsafe fn stroke_rounded_rect_subtle(rect: Rect, radius: f64, c: &ThemeColors) {
         super::objc_helpers::stroke_rounded_rect(
             rect,
             radius,
-            0.5,
-            ThemeColors::with_alpha(c.label, 0.10),
+            c.sub_border_w,
+            c.sub_border,
         );
     }
 }
@@ -1110,8 +1127,8 @@ unsafe fn draw_activity_card(
                 pill_rect,
                 5.0,
                 c.pill_bg,
-                ThemeColors::with_alpha(*accent, 0.25),
-                0.5,
+                c.accent_border(*accent),
+                c.pill_border_w,
             );
             draw_text(
                 lbl,
@@ -1138,8 +1155,8 @@ unsafe fn draw_activity_card(
                 box_rect,
                 5.5,
                 c.chart_bg,
-                ThemeColors::with_alpha(c.label, 0.08),
-                0.5,
+                c.sub_border,
+                c.sub_border_w,
             );
 
             let range = compute_power_range(&s.history.soc_power_w);
@@ -1184,7 +1201,7 @@ unsafe fn draw_activity_card(
                     x: plot.right(),
                     y: plot.y + plot.h * 0.5,
                 },
-                0.5,
+                c.divider_w,
                 c.grid_line,
                 true,
             );
@@ -1206,7 +1223,7 @@ unsafe fn draw_activity_card(
                 x: wl.content_right,
                 y: y - 3.5,
             },
-            0.5,
+            c.divider_w,
             c.grid_line,
             false,
         );
@@ -1273,8 +1290,8 @@ unsafe fn draw_activity_card(
                 bar_rect,
                 4.5,
                 c.chart_bg,
-                ThemeColors::with_alpha(c.label, 0.08),
-                0.5,
+                c.sub_border,
+                c.sub_border_w,
             );
 
             let sub_font = ns_font(8.5, FONT_WEIGHT_MEDIUM, true);
@@ -1458,8 +1475,8 @@ unsafe fn draw_io_sparkline_row(
                 spark_box,
                 4.5,
                 c.chart_bg,
-                ThemeColors::with_alpha(c.label, 0.08),
-                0.5,
+                c.sub_border,
+                c.sub_border_w,
             );
 
             let plot = Rect::new(
@@ -1531,7 +1548,7 @@ unsafe fn draw_processes_card(
         draw_line(
             Point { x: mid_x, y },
             Point { x: mid_x, y: bottom_y },
-            0.5,
+            c.divider_w,
             c.grid_line,
             false,
         );
@@ -1591,11 +1608,22 @@ unsafe fn draw_processes_card(
                 } else {
                     c.blue
                 };
-                fill_rounded_rect(
-                    Rect::new(left_x, ry, col_w * ratio, PROCESS_ROW_H),
-                    3.0,
-                    ThemeColors::with_alpha(bar_col, 0.16),
-                );
+                let row_rect = Rect::new(left_x, ry, col_w * ratio, PROCESS_ROW_H);
+                if c.high_contrast {
+                    fill_and_stroke_rounded_rect(
+                        row_rect,
+                        3.0,
+                        ThemeColors::with_alpha(bar_col, 0.18),
+                        ThemeColors::with_alpha(bar_col, 0.42),
+                        0.6,
+                    );
+                } else {
+                    fill_rounded_rect(
+                        row_rect,
+                        3.0,
+                        ThemeColors::with_alpha(bar_col, 0.16),
+                    );
+                }
 
                 let val_w = 38.0;
                 let pct_str = if proc_item.cpu_pct >= 100.0 {
@@ -1646,11 +1674,22 @@ unsafe fn draw_processes_card(
             {
                 let ry = y + i as f64 * (PROCESS_ROW_H + PROCESS_ROW_GAP);
                 let ratio = (proc_item.mem_bytes as f64 / max_mem).clamp(0.05, 1.0);
-                fill_rounded_rect(
-                    Rect::new(right_x, ry, col_w * ratio, PROCESS_ROW_H),
-                    3.0,
-                    ThemeColors::with_alpha(c.purple, 0.16),
-                );
+                let row_rect = Rect::new(right_x, ry, col_w * ratio, PROCESS_ROW_H);
+                if c.high_contrast {
+                    fill_and_stroke_rounded_rect(
+                        row_rect,
+                        3.0,
+                        ThemeColors::with_alpha(c.purple, 0.18),
+                        ThemeColors::with_alpha(c.purple, 0.42),
+                        0.6,
+                    );
+                } else {
+                    fill_rounded_rect(
+                        row_rect,
+                        3.0,
+                        ThemeColors::with_alpha(c.purple, 0.16),
+                    );
+                }
 
                 let val_w = 36.0;
                 let mem_str = format_mem_short(proc_item.mem_bytes);

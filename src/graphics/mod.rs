@@ -27,7 +27,10 @@ pub use layout::{
     thermal_fill_ratio, thermal_level, visible_cards, ChartRange, CoreBarRect, MemorySegments,
     Point, PressureLevel, Rect, ThermalLevel, CARD_WIDTH,
 };
-pub use menubar::{render_menubar_widget_image, MENUBAR_WIDGET_H, MENUBAR_WIDGET_W};
+pub use menubar::{
+    render_menubar_widget_image, render_menubar_widget_image_with_contrast, MENUBAR_WIDGET_H,
+    MENUBAR_WIDGET_W,
+};
 pub use model::{
     format_mem_short, format_minutes_short, format_rate_compact, format_swap_mb, format_uptime,
     ActivitySnapshot, BatteryHealthSnapshot, CardKind, CoreSample, DashboardSnapshot, FanSample,
@@ -474,6 +477,36 @@ mod tests {
                 hud.hide();
                 assert!(!hud.is_visible());
             }
+        });
+    }
+
+    #[test]
+    fn test_high_contrast_theme_tokens_and_menubar_widget() {
+        let snap = DashboardSnapshot::sample_apple_m4();
+        assert!(snap.high_contrast_borders);
+
+        with_autorelease_pool(|| unsafe {
+            let std_theme = ThemeColors::for_contrast(false);
+            let hc_theme = ThemeColors::for_contrast(true);
+
+            assert!(!std_theme.high_contrast);
+            assert!(hc_theme.high_contrast);
+            assert!(hc_theme.card_border_w > std_theme.card_border_w);
+            assert!(hc_theme.sub_border_w > std_theme.sub_border_w);
+            assert!(hc_theme.pill_border_w > std_theme.pill_border_w);
+            assert!(hc_theme.pill_border_alpha > std_theme.pill_border_alpha);
+            assert!(hc_theme.hud_border_w > std_theme.hud_border_w);
+
+            let img_hc = render_menubar_widget_image_with_contrast(
+                &snap.history.cpu_load,
+                snap.cpu_load_pct,
+                snap.memory.ram_pct,
+                true,
+            );
+            assert!(!img_hc.is_null());
+            let size: NSSize = msg_send![img_hc, size];
+            assert!((size.width - MENUBAR_WIDGET_W).abs() < 0.1);
+            assert!((size.height - MENUBAR_WIDGET_H).abs() < 0.1);
         });
     }
 }

@@ -8,7 +8,10 @@
 
 use super::cards::create_card_view;
 use super::layout::{card_height, visible_cards, Point, Rect, CARD_WIDTH};
-use super::menubar::{render_menubar_widget_image, MENUBAR_WIDGET_H, MENUBAR_WIDGET_W};
+use super::menubar::{
+    render_menubar_widget_image, render_menubar_widget_image_with_contrast, MENUBAR_WIDGET_H,
+    MENUBAR_WIDGET_W,
+};
 use super::model::DashboardSnapshot;
 use super::objc_helpers::{
     draw_text, fill_and_stroke_rounded_rect, fill_rounded_rect, measure_text_width, ns_font,
@@ -26,6 +29,7 @@ const IVAR_POPOVER_TOP: &str = "_macmonPopoverTop";
 const IVAR_POPOVER_H: &str = "_macmonPopoverH";
 const IVAR_BAR_TEXT_PTR: &str = "_macmonBarTextPtr";
 const IVAR_WIDGET_IMG: &str = "_macmonWidgetImg";
+const IVAR_HIGH_CONTRAST: &str = "_macmonHighContrast";
 
 const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
 
@@ -42,6 +46,7 @@ fn ensure_preview_canvas_class() -> &'static Class {
         decl.add_ivar::<f64>(IVAR_POPOVER_H);
         decl.add_ivar::<*mut std::ffi::c_void>(IVAR_BAR_TEXT_PTR);
         decl.add_ivar::<Id>(IVAR_WIDGET_IMG);
+        decl.add_ivar::<BOOL>(IVAR_HIGH_CONTRAST);
 
         unsafe {
             decl.add_method(
@@ -93,6 +98,8 @@ extern "C" fn preview_draw_rect(this: &Object, _cmd: Sel, _dirty: NSRect) {
         let popover_h: f64 = *this.get_ivar(IVAR_POPOVER_H);
         let text_ptr: *mut std::ffi::c_void = *this.get_ivar(IVAR_BAR_TEXT_PTR);
         let widget_img: Id = *this.get_ivar(IVAR_WIDGET_IMG);
+        let hc_flag: BOOL = *this.get_ivar(IVAR_HIGH_CONTRAST);
+        let high_contrast = hc_flag != NO;
 
         let color_cls = Class::get("NSColor").expect("NSColor");
 
@@ -185,11 +192,15 @@ extern "C" fn preview_draw_rect(this: &Object, _cmd: Sel, _dirty: NSRect) {
         } else {
             msg_send![color_cls, colorWithSRGBRed:0.960f64 green:0.963f64 blue:0.972f64 alpha:0.98f64]
         };
-        let menu_border: Id = if dark {
-            msg_send![color_cls, colorWithSRGBRed:1.0f64 green:1.0f64 blue:1.0f64 alpha:0.16f64]
+        let (border_rgb, border_alpha) = if dark {
+            (1.0f64, if high_contrast { 0.30f64 } else { 0.16f64 })
         } else {
-            msg_send![color_cls, colorWithSRGBRed:0.0f64 green:0.0f64 blue:0.0f64 alpha:0.14f64]
+            (0.0f64, if high_contrast { 0.24f64 } else { 0.14f64 })
         };
+        let menu_border: Id = msg_send![
+            color_cls,
+            colorWithSRGBRed:border_rgb green:border_rgb blue:border_rgb alpha:border_alpha
+        ];
 
         // Subtle outer drop shadow ring
         let shadow_col: Id = msg_send![color_cls, colorWithSRGBRed:0.0f64 green:0.0f64 blue:0.0f64 alpha:if dark { 0.34f64 } else { 0.12f64 }];
@@ -204,7 +215,13 @@ extern "C" fn preview_draw_rect(this: &Object, _cmd: Sel, _dirty: NSRect) {
             shadow_col,
         );
 
-        fill_and_stroke_rounded_rect(popover_rect, 11.0, menu_bg, menu_border, 0.75);
+        fill_and_stroke_rounded_rect(
+            popover_rect,
+            11.0,
+            menu_bg,
+            menu_border,
+            if high_contrast { 1.1 } else { 0.75 },
+        );
     });
 }
 
@@ -351,10 +368,11 @@ pub fn render_dashboard_preview_png(
             snapshot.cpu_load_pct.round(),
             snapshot.memory.ram_used_gb
         );
-        let widget_img = render_menubar_widget_image(
+        let widget_img = render_menubar_widget_image_with_contrast(
             &snapshot.history.cpu_load,
             snapshot.cpu_load_pct,
             snapshot.memory.ram_pct,
+            snapshot.high_contrast_borders,
         );
         let _: Id = msg_send![widget_img, retain];
 
@@ -368,6 +386,10 @@ pub fn render_dashboard_preview_png(
                 Box::into_raw(Box::new(bar_text)) as *mut std::ffi::c_void,
             );
             obj.set_ivar(IVAR_WIDGET_IMG, widget_img);
+            obj.set_ivar(
+                IVAR_HIGH_CONTRAST,
+                if snapshot.high_contrast_borders { YES } else { NO },
+            );
         }
 
         // Add each visible custom NSView card as a subview stacked cleanly top-to-bottom
