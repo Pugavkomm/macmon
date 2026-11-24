@@ -3280,7 +3280,7 @@ unsafe fn draw_battery_vampire_card(
                 .iter()
                 .take(vamp_count)
                 .map(|v| v.energy_impact)
-                .fold(35.0_f32, f32::max)
+                .fold(12.0_f32, f32::max)
                 .max(1.0);
 
             for (i, v) in s

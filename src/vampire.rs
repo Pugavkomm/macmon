@@ -7,7 +7,9 @@
 //! sleep/wake durations, wake reasons, `pmset -g stats` DarkWake counts, and overnight
 //! battery drain across sleep intervals.
 
-use crate::processes::{resolve_process_name, ticks_to_ns, timebase_ratio};
+use crate::processes::{
+    list_all_pids, read_rusage_v4, resolve_process_name, ticks_to_ns, timebase_ratio,
+};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::process::Command;
@@ -20,7 +22,6 @@ unsafe extern "C" {}
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {}
 
-const RUSAGE_INFO_V4: c_int = 4;
 const KERN_SUCCESS: i32 = 0;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
@@ -32,56 +33,6 @@ type CFStringRef = *const c_void;
 type CFDictionaryRef = *const c_void;
 type CFArrayRef = *const c_void;
 type CFNumberRef = *const c_void;
-
-/// Exact layout of `struct rusage_info_v4` from `<sys/resource.h>` (16-byte UUID + 35 x u64).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RusageInfoV4 {
-    ri_uuid: [u8; 16],
-    ri_user_time: u64,
-    ri_system_time: u64,
-    ri_pkg_idle_wkups: u64,
-    ri_interrupt_wkups: u64,
-    ri_pageins: u64,
-    ri_wired_size: u64,
-    ri_resident_size: u64,
-    ri_phys_footprint: u64,
-    ri_proc_start_abstime: u64,
-    ri_proc_exit_abstime: u64,
-    ri_child_user_time: u64,
-    ri_child_system_time: u64,
-    ri_child_pkg_idle_wkups: u64,
-    ri_child_interrupt_wkups: u64,
-    ri_child_pageins: u64,
-    ri_child_elapsed_abstime: u64,
-    ri_diskio_bytesread: u64,
-    ri_diskio_byteswritten: u64,
-    ri_cpu_time_qos_default: u64,
-    ri_cpu_time_qos_maintenance: u64,
-    ri_cpu_time_qos_background: u64,
-    ri_cpu_time_qos_utility: u64,
-    ri_cpu_time_qos_legacy: u64,
-    ri_cpu_time_qos_user_initiated: u64,
-    ri_cpu_time_qos_user_interactive: u64,
-    ri_billed_system_time: u64,
-    ri_serviced_system_time: u64,
-    ri_logical_writes: u64,
-    ri_lifetime_max_phys_footprint: u64,
-    ri_instructions: u64,
-    ri_cycles: u64,
-    ri_billed_energy: u64,
-    ri_serviced_energy: u64,
-    ri_interval_max_phys_footprint: u64,
-    ri_runnable_time: u64,
-}
-
-const _: () = assert!(std::mem::size_of::<RusageInfoV4>() == 296);
-
-impl Default for RusageInfoV4 {
-    fn default() -> Self {
-        unsafe { std::mem::zeroed() }
-    }
-}
 
 /// Exact 64-bit macOS `struct timeval` layout returned by `kern.sleeptime` / `kern.waketime`.
 #[repr(C)]
@@ -96,8 +47,6 @@ const _: () = assert!(std::mem::size_of::<TimeVal>() == 16);
 unsafe extern "C" {
     static kCFAllocatorDefault: CFAllocatorRef;
 
-    fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
-    fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
     fn sysctlbyname(
         name: *const c_char,
         oldp: *mut c_void,
@@ -978,8 +927,8 @@ impl VampireSampler {
             .map(|b| (b.pid, (b.blocks_display, b.blocks_system)))
             .collect();
 
-        let count_hint = unsafe { proc_listallpids(ptr::null_mut(), 0) };
-        if count_hint <= 0 {
+        let pid_count = list_all_pids(&mut self.pid_scratch);
+        if pid_count == 0 {
             return VampireReport {
                 sleep_blockers,
                 last_sleep: self.sleep_tracker.last_session.clone(),
@@ -987,25 +936,6 @@ impl VampireSampler {
                 ..Default::default()
             };
         }
-
-        let cap = (count_hint as usize).saturating_add(64);
-        self.pid_scratch.resize(cap, 0);
-        let bytes_written = unsafe {
-            proc_listallpids(
-                self.pid_scratch.as_mut_ptr() as *mut c_void,
-                (self.pid_scratch.len() * std::mem::size_of::<i32>()) as c_int,
-            )
-        };
-        if bytes_written <= 0 {
-            return VampireReport {
-                sleep_blockers,
-                last_sleep: self.sleep_tracker.last_session.clone(),
-                pmset_stats: self.sleep_tracker.latest_pmset,
-                ..Default::default()
-            };
-        }
-        let pid_count =
-            (bytes_written as usize / std::mem::size_of::<i32>()).min(self.pid_scratch.len());
 
         let (numer, denom) = timebase_ratio();
         let mut next_rusage = HashMap::with_capacity(pid_count);
@@ -1016,16 +946,9 @@ impl VampireSampler {
 
         for idx in 0..pid_count {
             let pid = self.pid_scratch[idx];
-            if pid <= 0 {
+            let Some(ru) = read_rusage_v4(pid) else {
                 continue;
-            }
-            let mut ru = RusageInfoV4::default();
-            let rc = unsafe {
-                proc_pid_rusage(pid, RUSAGE_INFO_V4, &mut ru as *mut RusageInfoV4 as *mut c_void)
             };
-            if rc != 0 {
-                continue;
-            }
 
             let cpu_ticks = ru.ri_user_time.saturating_add(ru.ri_system_time);
             let p_qos_ticks = ru
@@ -1141,7 +1064,10 @@ impl VampireSampler {
         } else {
             2.0
         };
-        let impact_denom = total_impact.max(1.0);
+        // Account for baseline unattributed SoC/system/root daemons (WindowServer, kernel_task)
+        // so idle workloads never assign 100% of total wattage to one tiny process.
+        const IDLE_IMPACT_FLOOR: f32 = 15.0;
+        let impact_denom = total_impact + IDLE_IMPACT_FLOOR;
 
         let top_vampires = if ready && limit > 0 {
             candidates
@@ -1197,7 +1123,7 @@ mod tests {
 
     #[test]
     fn test_rusage_v4_and_timeval_sizes_match_sdk() {
-        assert_eq!(std::mem::size_of::<RusageInfoV4>(), 296);
+        assert_eq!(std::mem::size_of::<crate::processes::RusageInfoV4>(), 296);
         assert_eq!(std::mem::size_of::<TimeVal>(), 16);
     }
 
@@ -1337,6 +1263,8 @@ User Wake Count:10
         for pair in second.top_vampires.windows(2) {
             assert!(pair[0].energy_impact >= pair[1].energy_impact - 1e-4);
         }
+        let sum_w: f32 = second.top_vampires.iter().map(|v| v.est_watts).sum();
+        assert!(sum_w <= 8.05, "attributed power {sum_w}W exceeded 8.0W ref");
 
         sampler.clear_process_history();
         assert!(sampler.is_cold());

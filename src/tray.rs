@@ -595,10 +595,14 @@ pub fn sync_dashboard_diagnostics(
 pub fn reference_power_for_vampire(m: &SystemMetrics) -> f32 {
     if let Some(net) = m.battery_details.and_then(|d| d.net_power_w) {
         if net < -0.2 {
-            return net.abs();
+            return net.abs().max(m.soc_power_w);
         }
     }
-    m.sys_power_w.max(m.soc_power_w).max(1.5)
+    if m.soc_power_w > 0.1 {
+        m.soc_power_w
+    } else {
+        m.sys_power_w.max(1.5)
+    }
 }
 
 /// Synchronizes Battery Vampire, Wakeups & Sleep Drain report into `DashboardSnapshot`.

@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const PROC_PIDTASKINFO: c_int = 4;
+const RUSAGE_INFO_V4: c_int = 4;
 
 /// Exact layout of `struct proc_taskinfo` from macOS SDK `<sys/proc_info.h>`.
 #[repr(C)]
@@ -36,6 +37,56 @@ struct ProcTaskInfo {
 
 const _: () = assert!(std::mem::size_of::<ProcTaskInfo>() == 96);
 
+/// Exact layout of `struct rusage_info_v4` from macOS SDK `<sys/resource.h>` (16-byte UUID + 35 x u64).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct RusageInfoV4 {
+    pub ri_uuid: [u8; 16],
+    pub ri_user_time: u64,
+    pub ri_system_time: u64,
+    pub ri_pkg_idle_wkups: u64,
+    pub ri_interrupt_wkups: u64,
+    pub ri_pageins: u64,
+    pub ri_wired_size: u64,
+    pub ri_resident_size: u64,
+    pub ri_phys_footprint: u64,
+    pub ri_proc_start_abstime: u64,
+    pub ri_proc_exit_abstime: u64,
+    pub ri_child_user_time: u64,
+    pub ri_child_system_time: u64,
+    pub ri_child_pkg_idle_wkups: u64,
+    pub ri_child_interrupt_wkups: u64,
+    pub ri_child_pageins: u64,
+    pub ri_child_elapsed_abstime: u64,
+    pub ri_diskio_bytesread: u64,
+    pub ri_diskio_byteswritten: u64,
+    pub ri_cpu_time_qos_default: u64,
+    pub ri_cpu_time_qos_maintenance: u64,
+    pub ri_cpu_time_qos_background: u64,
+    pub ri_cpu_time_qos_utility: u64,
+    pub ri_cpu_time_qos_legacy: u64,
+    pub ri_cpu_time_qos_user_initiated: u64,
+    pub ri_cpu_time_qos_user_interactive: u64,
+    pub ri_billed_system_time: u64,
+    pub ri_serviced_system_time: u64,
+    pub ri_logical_writes: u64,
+    pub ri_lifetime_max_phys_footprint: u64,
+    pub ri_instructions: u64,
+    pub ri_cycles: u64,
+    pub ri_billed_energy: u64,
+    pub ri_serviced_energy: u64,
+    pub ri_interval_max_phys_footprint: u64,
+    pub ri_runnable_time: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<RusageInfoV4>() == 296);
+
+impl Default for RusageInfoV4 {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MachTimebaseInfo {
@@ -45,6 +96,7 @@ struct MachTimebaseInfo {
 
 unsafe extern "C" {
     fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+    fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
     fn proc_pidinfo(
         pid: c_int,
         flavor: c_int,
@@ -55,6 +107,46 @@ unsafe extern "C" {
     fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
     fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+}
+
+/// Enumerates all system PIDs into `scratch` and returns the PID count.
+///
+/// Note: on Darwin `proc_listallpids(buf, bufsize)` returns the **number of PIDs**,
+/// NOT byte count (unlike `proc_listpids`). Dividing by `sizeof(i32)` would drop 75% of processes!
+pub fn list_all_pids(scratch: &mut Vec<i32>) -> usize {
+    let count_hint = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if count_hint <= 0 {
+        return 0;
+    }
+    let cap = (count_hint as usize).saturating_add(128);
+    scratch.resize(cap, 0);
+    let pids_returned = unsafe {
+        proc_listallpids(
+            scratch.as_mut_ptr() as *mut c_void,
+            (scratch.len() * std::mem::size_of::<i32>()) as c_int,
+        )
+    };
+    if pids_returned <= 0 {
+        return 0;
+    }
+    (pids_returned as usize).min(scratch.len())
+}
+
+/// Reads `rusage_info_v4` (`ri_phys_footprint`, CPU QoS times, wakeups, disk I/O) for `pid`.
+#[inline]
+pub(crate) fn read_rusage_v4(pid: i32) -> Option<RusageInfoV4> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut ru = RusageInfoV4::default();
+    let rc = unsafe {
+        proc_pid_rusage(pid, RUSAGE_INFO_V4, &mut ru as *mut RusageInfoV4 as *mut c_void)
+    };
+    if rc == 0 {
+        Some(ru)
+    } else {
+        None
+    }
 }
 
 pub fn timebase_ratio() -> (u64, u64) {
@@ -237,24 +329,11 @@ impl ProcessSampler {
             .filter(|&ns| ns >= 50_000_000 && ns <= 15_000_000_000);
         let cpu_ready = elapsed_ns.is_some() && !self.prev_cpu_ns.is_empty();
 
-        // 1. Enumerate PIDs via `proc_listallpids`
-        let count_hint = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
-        if count_hint <= 0 {
+        // 1. Enumerate all PIDs (`proc_listallpids` returns PID count, not bytes)
+        let pid_count = list_all_pids(&mut self.pid_scratch);
+        if pid_count == 0 {
             return TopProcesses::default();
         }
-        let cap = (count_hint as usize).saturating_add(64);
-        self.pid_scratch.resize(cap, 0);
-        let bytes_written = unsafe {
-            proc_listallpids(
-                self.pid_scratch.as_mut_ptr() as *mut c_void,
-                (self.pid_scratch.len() * std::mem::size_of::<i32>()) as c_int,
-            )
-        };
-        if bytes_written <= 0 {
-            return TopProcesses::default();
-        }
-        let pid_count =
-            (bytes_written as usize / std::mem::size_of::<i32>()).min(self.pid_scratch.len());
 
         let (numer, denom) = timebase_ratio();
         let mut next_cpu_ns = HashMap::with_capacity(pid_count);
@@ -266,21 +345,34 @@ impl ProcessSampler {
             if pid <= 0 {
                 continue;
             }
-            let mut info = ProcTaskInfo::default();
-            let ret = unsafe {
-                proc_pidinfo(
-                    pid,
-                    PROC_PIDTASKINFO,
-                    0,
-                    &mut info as *mut ProcTaskInfo as *mut c_void,
-                    info_size,
+            let (total_ticks, mem_bytes) = if let Some(ru) = read_rusage_v4(pid) {
+                let ticks = ru.ri_user_time.saturating_add(ru.ri_system_time);
+                let mem = if ru.ri_phys_footprint > 0 {
+                    ru.ri_phys_footprint
+                } else {
+                    ru.ri_resident_size
+                };
+                (ticks, mem)
+            } else {
+                let mut info = ProcTaskInfo::default();
+                let ret = unsafe {
+                    proc_pidinfo(
+                        pid,
+                        PROC_PIDTASKINFO,
+                        0,
+                        &mut info as *mut ProcTaskInfo as *mut c_void,
+                        info_size,
+                    )
+                };
+                if ret < info_size {
+                    continue;
+                }
+                (
+                    info.pti_total_user.saturating_add(info.pti_total_system),
+                    info.pti_resident_size,
                 )
             };
-            if ret < info_size {
-                continue;
-            }
 
-            let total_ticks = info.pti_total_user.saturating_add(info.pti_total_system);
             let total_ns = ticks_to_ns(total_ticks, numer, denom);
             next_cpu_ns.insert(pid, total_ns);
 
@@ -295,7 +387,7 @@ impl ProcessSampler {
             raw_samples.push(RawPidSample {
                 pid,
                 cpu_pct,
-                mem_bytes: info.pti_resident_size,
+                mem_bytes,
             });
         }
 
@@ -418,5 +510,23 @@ mod tests {
 
         sampler.clear();
         assert!(sampler.is_cold());
+    }
+
+    #[test]
+    fn test_list_all_pids_returns_full_count_without_quarter_truncation() {
+        let hint = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+        assert!(hint > 10, "expected >10 system PIDs, got {hint}");
+        let mut scratch = Vec::new();
+        let count = list_all_pids(&mut scratch);
+        assert!(
+            count * 4 >= (hint as usize) * 3,
+            "list_all_pids truncated list: count={count}, hint={hint}"
+        );
+        let my_pid = std::process::id() as i32;
+        assert!(
+            scratch[..count].contains(&my_pid),
+            "expected current PID {my_pid} in list_all_pids output"
+        );
+        assert_eq!(std::mem::size_of::<RusageInfoV4>(), 296);
     }
 }
