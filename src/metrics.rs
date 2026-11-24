@@ -1612,15 +1612,37 @@ mod tests {
             ..Default::default()
         };
 
-        // Backward-compatible v0.1.0 styles
-        assert_eq!(m.format_title(DisplayStyle::Compact), "42°C  12%  8.2G (128MS)");
+        // Default temperature-only menu bar styles (narrow footprint for notched displays)
+        assert_eq!(m.format_title(DisplayStyle::Compact), "42°C");
+        assert_eq!(m.format_title(DisplayStyle::WithIcons), "🌡 42°C");
+        assert_eq!(m.format_title(DisplayStyle::Minimal), "42°");
+        assert_eq!(m.format_title(DisplayStyle::Detailed), "CPU: 42°C");
+
+        // Multi-metric menu bar styles when CPU Load, RAM, and Swap are explicitly enabled
+        let full_mb = MenuBarConfig {
+            show_temp: true,
+            show_cpu_load: true,
+            show_ram: true,
+            show_swap: true,
+            show_power: false,
+            show_mini_graph: true,
+        };
+        let mut cfg_full = AppConfig {
+            style: DisplayStyle::Compact,
+            menubar: full_mb,
+            ..Default::default()
+        };
+        assert_eq!(m.format_title_with_config(&cfg_full), "42°C  12%  8.2G (128MS)");
+        cfg_full.style = DisplayStyle::WithIcons;
         assert_eq!(
-            m.format_title(DisplayStyle::WithIcons),
+            m.format_title_with_config(&cfg_full),
             "🌡 42°C  ⚡ 12%  🧠 8.2G (128MS)"
         );
-        assert_eq!(m.format_title(DisplayStyle::Minimal), "42° 12% 8G (128MS)");
+        cfg_full.style = DisplayStyle::Minimal;
+        assert_eq!(m.format_title_with_config(&cfg_full), "42° 12% 8G (128MS)");
+        cfg_full.style = DisplayStyle::Detailed;
         assert_eq!(
-            m.format_title(DisplayStyle::Detailed),
+            m.format_title_with_config(&cfg_full),
             "CPU: 42°C 12% | RAM: 8.2G (128MS)"
         );
 

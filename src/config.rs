@@ -64,15 +64,15 @@ impl TempUnit {
 pub struct MenuBarConfig {
     #[serde(default = "default_true")]
     pub show_temp: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_cpu_load: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_ram: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_swap: bool,
     #[serde(default)]
     pub show_power: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_mini_graph: bool,
 }
 
@@ -80,11 +80,11 @@ impl Default for MenuBarConfig {
     fn default() -> Self {
         Self {
             show_temp: true,
-            show_cpu_load: true,
-            show_ram: true,
-            show_swap: true,
+            show_cpu_load: false,
+            show_ram: false,
+            show_swap: false,
             show_power: false,
-            show_mini_graph: true,
+            show_mini_graph: false,
         }
     }
 }
@@ -218,11 +218,11 @@ mod tests {
         assert_eq!(cfg.temp_unit, TempUnit::Celsius);
         assert_eq!(cfg.menubar, MenuBarConfig::default());
         assert!(cfg.menubar.show_temp);
-        assert!(cfg.menubar.show_cpu_load);
-        assert!(cfg.menubar.show_ram);
-        assert!(cfg.menubar.show_swap);
+        assert!(!cfg.menubar.show_cpu_load);
+        assert!(!cfg.menubar.show_ram);
+        assert!(!cfg.menubar.show_swap);
         assert!(!cfg.menubar.show_power);
-        assert!(cfg.menubar.show_mini_graph);
+        assert!(!cfg.menubar.show_mini_graph);
         assert_eq!(cfg.sections, DropdownSections::default());
         assert!(cfg.sections.show_charts);
         assert!(cfg.sections.show_per_core);
@@ -265,11 +265,11 @@ mod tests {
         assert_eq!(cfg.interval_secs, 2);
         assert_eq!(cfg.temp_unit, TempUnit::Fahrenheit);
         assert!(cfg.menubar.show_temp);
-        assert!(cfg.menubar.show_cpu_load);
+        assert!(!cfg.menubar.show_cpu_load);
         assert!(!cfg.menubar.show_ram);
-        assert!(cfg.menubar.show_swap);
+        assert!(!cfg.menubar.show_swap);
         assert!(cfg.menubar.show_power);
-        assert!(cfg.menubar.show_mini_graph);
+        assert!(!cfg.menubar.show_mini_graph);
         assert!(!cfg.sections.show_charts);
         assert!(cfg.sections.show_per_core);
         assert!(cfg.sections.show_thermals);

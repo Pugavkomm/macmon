@@ -1618,7 +1618,7 @@ impl TrayUi {
             let font = ns_font(12.5, FONT_WEIGHT_REGULAR, true);
             let _: () = msg_send![button, setFont: font];
 
-            let initial_title = ns_string_auto("macmon...");
+            let initial_title = ns_string_auto("--°C");
             let _: () = msg_send![button, setTitle: initial_title];
 
             // 2. Root NSMenu + NSMenuDelegate for lazy rendering
@@ -2886,23 +2886,27 @@ mod tests {
         assert!(apply_config_action(&mut cfg, TAG_TEMP_CELSIUS));
         assert_eq!(cfg.temp_unit, TempUnit::Celsius);
 
-        // Menu bar toggles
-        assert!(cfg.menubar.show_mini_graph);
-        assert!(apply_config_action(&mut cfg, TAG_MB_MINI_GRAPH));
+        // Menu bar toggles (temperature-only by default)
         assert!(!cfg.menubar.show_mini_graph);
+        assert!(apply_config_action(&mut cfg, TAG_MB_MINI_GRAPH));
+        assert!(cfg.menubar.show_mini_graph);
 
         assert!(!cfg.menubar.show_power);
         assert!(apply_config_action(&mut cfg, TAG_MB_POWER));
         assert!(cfg.menubar.show_power);
 
+        assert!(cfg.menubar.show_temp);
         assert!(apply_config_action(&mut cfg, TAG_MB_TEMP));
         assert!(!cfg.menubar.show_temp);
-        assert!(apply_config_action(&mut cfg, TAG_MB_CPU_LOAD));
         assert!(!cfg.menubar.show_cpu_load);
-        assert!(apply_config_action(&mut cfg, TAG_MB_RAM));
+        assert!(apply_config_action(&mut cfg, TAG_MB_CPU_LOAD));
+        assert!(cfg.menubar.show_cpu_load);
         assert!(!cfg.menubar.show_ram);
-        assert!(apply_config_action(&mut cfg, TAG_MB_SWAP));
+        assert!(apply_config_action(&mut cfg, TAG_MB_RAM));
+        assert!(cfg.menubar.show_ram);
         assert!(!cfg.menubar.show_swap);
+        assert!(apply_config_action(&mut cfg, TAG_MB_SWAP));
+        assert!(cfg.menubar.show_swap);
 
         // Dropdown section toggles
         assert!(apply_config_action(&mut cfg, TAG_SEC_CHARTS));
